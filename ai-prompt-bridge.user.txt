@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AI Prompt Bridge
 // @namespace    https://ai-prompt-bridge.local/ai-prompt-bridge
-// @version      1.94.9
+// @version      1.95.0
 // @description  Cross-AI prompt bridge for ChatGPT, Gemini, Claude, DeepSeek, Qwen, Perplexity and Cursor workflows. Dual Alt+W modes: editable OneNote readable export and Alt+Shift+W ChatGPT visual snapshot.
 // @author       Rossi
 // @match        https://chatgpt.com/*
@@ -30,7 +30,7 @@
 (function () {
     "use strict";
 
-    const AI_PROMPT_BRIDGE_VERSION = "1.94.9";
+    const AI_PROMPT_BRIDGE_VERSION = "1.95.0";
     console.log("[AI Prompt Bridge] injected", AI_PROMPT_BRIDGE_VERSION, location.href);
 
     function showStartupProbe() {
@@ -625,113 +625,107 @@
         return outer[0].querySelector('[data-thread-user-message-navigation-content]') ? null : outer[0];
     }
 
+    // v1.95: Determine turn boundaries before examining renderer-specific markup.
+    // A DIL/Markdown root may contain several turns; it is never a trusted
+    // answer boundary on its own. Do not use viewport-sized / longest fallbacks.
     function collectChatGPTBoundedTurns(latestOnly = false, main = latestOnly ? latestChatGPTThread() : document.querySelector('main,[role="main"]'), forPicker = false) {
         if (!main) return [];
         const users = getChatGPTUserBubbles(main, [], latestOnly || forPicker).sort((a,b) =>
-            a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
-        const answerSelector = '[data-message-author-role="assistant"],[data-testid*="assistant-message"],'+
-            '[class*="DilResponseRoot"],[class*="MarkdownRoot"],.markdown,.prose';
+            (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
         const blocks = [];
-        const append = (role,node,anchor) => {
-            const text = cleanExportMultiline(node.innerText || node.textContent || '');
+        const assistantSelector = '[data-message-author-role="assistant"],[data-testid*="assistant-message"],'+
+            '[data-chatgpt-search-unit-key$=":assistant"],[data-content-search-unit-key$=":assistant"],'+
+            '[class*="DilResponseRoot"],[class*="MarkdownRoot"],.markdown,.prose,[data-markdown-text-style]';
+        const richSelector = 'p,h1,h2,h3,h4,h5,h6,li,blockquote,pre,table,[data-markdown-text-style]';
+        const uiSelector = 'nav,aside,form,textarea,input,button,script,style,'+
+            '[data-testid*="composer"],#'+PANEL_ID+',#'+BUBBLE_ID+',#ai-prompt-bridge-startup-probe';
+        const normalize = node => cleanExportMultiline(node.innerText || node.textContent || '');
+        const put = (role,node,anchor) => {
+            const text = normalize(node);
             if (text || node.querySelector('img')) blocks.push({role,node,text,kind:'bounded-turn',anchor});
         };
-        const extract = (range,anchor) => {
+        const content = (range, anchor) => {
             const clipped = document.createElement('div');
             clipped.appendChild(range.cloneContents());
-            // Some Project renderers expose only the answer action bar.
-            // A standalone Copy button (for example on code) is insufficient.
-            if (!clipped.querySelector(answerSelector) && users.length) {
-                // The Project renderer exposes a completed turn and one or more
-                // Markdown body containers before its localized action bar.
-                const projectBars = [...clipped.querySelectorAll(
-                    '[data-talvt-turn-state="complete"] .turn-action-controls'
-                )].filter(bar => !bar.closest('[class~="group/user-message"]') &&
-                    bar.querySelector('button[aria-label="複製"],button[aria-label="Copy"],[data-testid="copy-turn-action-button"]') &&
-                    bar.closest('[data-talvt-turn-state]').querySelector('[data-markdown-text-style]'));
+            // A valid user boundary should leave only this turn's reply.
+            // Never silently throw out embedded user turns and call it success.
+            const forbiddenUser = '[data-message-author-role="user"],[data-turn="user"],'+
+                '[data-testid*="user-message"],[class~="group/user-message"],'+
+                '[data-chatgpt-search-unit-key$=":user"],[data-content-search-unit-key$=":user"]';
+            if (clipped.querySelector(forbiddenUser)) {
+                console.warn('[AI Prompt Bridge] v1.95 nested user turn in candidate; refused');
+                return;
+            }
+            let roots = [...clipped.querySelectorAll(assistantSelector)];
+            roots = roots.filter(node=>!roots.some(parent=>parent!==node && parent.contains(node)));
+            // Explicit assistant role or DIL / Markdown elements may be wrapped in
+            // a partially cloned ancestor. Retain ALL siblings after the user,
+            // not merely the largest individual Markdown paragraph.
+            let answer = clipped;
+            if (roots.length === 1 &&
+                (roots[0].textContent || '').replace(/\s/g,'') === (clipped.textContent || '').replace(/\s/g,'')) {
+                answer = roots[0];
+            }
+            if (!roots.length) {
+                // Modern ChatGPT Project views can expose plain HTML / DIL
+                // without an assistant class. Require an answer-specific action
+                // toolbar in the clipped turn; a code-block Copy button alone
+                // does NOT qualify.
                 const copy = '[data-testid="copy-turn-action-button"],button[aria-label="Copy"],button[aria-label="複製"]';
-                const feedback = '[data-testid="good-response-turn-action-button"],'+
+                const responseActions = '[data-testid="good-response-turn-action-button"],'+
                     '[data-testid="bad-response-turn-action-button"],button[aria-label="Good response"],'+
                     'button[aria-label="Bad response"],button[aria-label="好回覆"],button[aria-label="差回覆"]';
-                const bars = new Set(projectBars);
-                for (const button of projectBars.length ? [] : clipped.querySelectorAll(copy)) {
-                    for (let bar = button.parentElement; bar && bar !== clipped; bar = bar.parentElement) {
-                        if (bar.querySelector(feedback) && !bar.querySelector('p,h1,h2,h3,h4,pre,table')) {
-                            bars.add(bar);
+                const bars = [...clipped.querySelectorAll('[data-talvt-turn-state="complete"] .turn-action-controls')]
+                    .filter(bar=>bar.querySelector(copy));
+                for (const button of clipped.querySelectorAll(copy)) {
+                    for (let bar=button.parentElement;bar && bar!==clipped;bar=bar.parentElement) {
+                        if (bar.querySelector(responseActions) && !bar.querySelector(richSelector)) {
+                            bars.push(bar);
                             break;
                         }
                     }
                 }
-                const answer = document.createElement('div');
-                answer.className = 'markdown';
-                if ((latestOnly || forPicker) && !bars.size) {
-                    const bodies = [...clipped.querySelectorAll(
-                        '[data-chatgpt-search-unit-key$=":assistant"] [data-markdown-text-style],'+
-                        '[data-content-search-unit-key$=":assistant"] [data-markdown-text-style]'
-                    )];
-                    if (!bodies.length) return;
-                    bodies.filter(body => !bodies.some(other => other !== body && other.contains(body)))
-                        .forEach(body => answer.append(...body.childNodes));
-                } else {
-                    if (bars.size !== 1) return;
-                    const body = document.createRange();
-                    const bar = [...bars][0];
-                    body.selectNodeContents(projectBars.length ? bar.closest('[data-talvt-turn-state]') : clipped);
-                    body.setEndBefore(bar);
-                    const fragment = body.cloneContents();
-                    if (!fragment.querySelector('p,h1,h2,h3,h4,h5,h6,pre,ul,ol,blockquote,table')) return;
-                    const markdown = projectBars.length ? [...fragment.querySelectorAll('[data-markdown-text-style]')] : [];
-                    if (markdown.length === 1 && markdown[0].textContent.trim() === fragment.textContent.trim()) {
-                        answer.append(...markdown[0].childNodes);
-                    } else {
-                        answer.appendChild(fragment);
-                    }
-                }
-                clipped.replaceChildren(answer);
+                const uniqueBars = [...new Set(bars)];
+                if (uniqueBars.length !== 1) return;
+                // The action bar proves the reply is finished; don't export it.
+                uniqueBars[0].remove();
+                answer = clipped;
             }
-            clipped.querySelectorAll('nav,aside,form,textarea,input,button,script,style,'+
-                '[data-testid*="composer"],#'+PANEL_ID+',#'+BUBBLE_ID).forEach(n=>n.remove());
-            // Keep outermost answer containers only AFTER clipping, so sibling
-            // Markdown parts, tables and Writing Blocks survive as one answer.
-            let roots = [...clipped.querySelectorAll(answerSelector)];
-            roots = roots.filter(n=>!roots.some(p=>p!==n && p.contains(n)));
-            if (!roots.length) return;
-            const plain = n => (n.textContent || '').replace(/\s/g,'');
-            const answer = roots.length === 1 && plain(roots[0]) === plain(clipped) ? roots[0] : clipped;
-            answer.querySelectorAll('[contenteditable]').forEach(n=>n.removeAttribute('contenteditable'));
+            answer.querySelectorAll(uiSelector).forEach(node=>node.remove());
+            const clean = normalize(answer);
+            if (!clean && !answer.querySelector('img')) return;
+            answer.querySelectorAll('[contenteditable]').forEach(node=>node.removeAttribute('contenteditable'));
             answer.setAttribute('data-ai-prompt-bridge-single-answer','1');
             answer.setAttribute('data-ai-prompt-bridge-altw-structured','1');
-            append('assistant',answer,anchor);
+            put('assistant',answer,anchor);
         };
         if (!users.length) {
-            // Without a user boundary, only explicit assistant message roots
-            // establish distinct replies. A renderer class alone proves nothing.
-            const explicit = [...main.querySelectorAll('[data-message-author-role="assistant"],[data-testid*="assistant-message"]')];
-            explicit.filter(n=>(!latestOnly || isActiveChatGPTContainer(n)) && !explicit.some(p=>p!==n && p.contains(n))).forEach(n=>{
-                const range = document.createRange(); range.selectNode(n); extract(range,n);
-            });
+            const explicit = [...main.querySelectorAll('[data-message-author-role="assistant"],[data-testid*="assistant-message"]')]
+                .filter(node=>!node.closest(`#${PANEL_ID},#${BUBBLE_ID}`));
+            const distinct = explicit.filter(node=>!explicit.some(parent=>parent!==node && parent.contains(node)));
+            for (const node of distinct) {
+                const range=document.createRange(); range.selectNode(node);
+                content(range,node);
+            }
             return blocks;
         }
         if (latestOnly) {
-            const lastUser = users[users.length - 1];
-            const range = document.createRange();
-            range.selectNodeContents(main);
-            range.setStartAfter(lastUser);
-            extract(range, lastUser);
+            const user = users[users.length-1];
+            const range=document.createRange(); range.selectNodeContents(main);
+            range.setStartAfter(user);
+            content(range,user);
             return blocks;
         }
-        // Include an already loaded answer whose earlier user turn is virtualized.
-        const leading = document.createRange();
-        leading.selectNodeContents(main);
-        if (users.length) leading.setEndBefore(users[0]);
-        extract(leading,main);
+        // Preserve replies whose earlier prompt is not loaded in a virtualized page.
+        const leading=document.createRange(); leading.selectNodeContents(main);
+        leading.setEndBefore(users[0]);
+        content(leading,main);
         users.forEach((user,i)=>{
-            append('user',user,user);
-            const range = document.createRange();
-            range.selectNodeContents(main);
+            put('user',user,user);
+            const range=document.createRange(); range.selectNodeContents(main);
             range.setStartAfter(user);
             if (users[i+1]) range.setEndBefore(users[i+1]);
-            extract(range,user);
+            content(range,user);
         });
         return blocks;
     }
@@ -6824,7 +6818,7 @@ ${body}
                         "text/plain": new Blob([textContent], { type: "text/plain" })
                     })
                 ]);
-                toast(`Alt+W 已複製 OneNote 可讀版：${textContent.length} 字`);
+                toast(`Alt+W v${AI_PROMPT_BRIDGE_VERSION} 已複製最新 AI 回答：${textContent.length} 字`);
                 return;
             }
         } catch (error) {
@@ -6833,7 +6827,7 @@ ${body}
 
         try {
             if (writeSingleAnswerViaCopyEvent(htmlContent, textContent)) {
-                toast(`Alt+W 已複製 OneNote 可讀版：${textContent.length} 字`);
+                toast(`Alt+W v${AI_PROMPT_BRIDGE_VERSION} 已複製最新 AI 回答：${textContent.length} 字`);
                 return;
             }
         } catch (error) {

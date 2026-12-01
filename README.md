@@ -1,3 +1,26 @@
+# AI Prompt Bridge v1.95.0
+
+以使用者上傳的 **v1.94.9 完整程式**為基準，只更新 ChatGPT User/AI 回合擷取邏輯與 Alt+W 提示。保留其餘功能與既有 OneNote 匯出轉換。下方保留 v1.94.9 原始說明，供版本追溯。
+
+## v1.95.0 變更
+
+- Alt+W：根據已辨識 User 回合切割 DOM，擷取最新一則 AI 回答，不把整個 Session 當作單則答案。標準角色標記、DIL、Markdown 及有回答專屬工具列的無角色標記內容均納入測試。
+- Alt+N：共用正確的回合邊界，維持完整已載入 User／AI 回合順序。
+- 最新 User 問題尚未回答、只有程式碼 Copy 按鈕等不可確認的情境，保留剪貼簿並顯示警示。
+- 保留既有 16pt OneNote 段落、箭頭、樹狀目錄、Phase、表格，以及 Alt+S、Alt+J、Gemini 等快捷鍵實作。
+- 成功提示增加 v1.95.0 版本號，便於確認執行中的 Tampermonkey 腳本。
+
+## 安裝與測試
+
+1. Tampermonkey 只保留 **一份啟用**的 AI Prompt Bridge。
+2. 將本 ZIP 的 `ai-prompt-bridge.user.js` **完整內容**取代現有腳本，確認版本 1.95.0，儲存並重新整理頁面。
+3. 在多回合 ChatGPT 對話按 Alt+W，確認 OneNote 只含最後一則 AI 完整回答；按 Alt+N，確認包含所有已載入的 User/AI 回合。
+4. 驗證表格、普通箭頭句子及樹狀目錄的貼上格式，並測試 Alt+S／Alt+J。
+
+**驗證界限：** Node.js 語法與 Chromium／Playwright 人工 DOM 回歸已通過；尚未連線至使用者實際 Opera／Tampermonkey／OneNote 做端到端實機驗收。請勿在確認功能前推送為穩定版本。
+
+## v1.94.9 原始 README（保留）
+
 # AI Prompt Bridge v1.94.9
 
 以 v1.94.8 為基準。Alt+N 複製目前對話後，提示會顯示平台、頁面可取得的標題、可辨識的對話 ID，以及則數與字數。OneNote 正文沿用既有格式。
