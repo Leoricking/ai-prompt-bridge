@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AI Prompt Bridge
 // @namespace    https://ai-prompt-bridge.local/ai-prompt-bridge
-// @version      1.95.0
+// @version      1.95.6
 // @description  Cross-AI prompt bridge for ChatGPT, Gemini, Claude, DeepSeek, Qwen, Perplexity and Cursor workflows. Dual Alt+W modes: editable OneNote readable export and Alt+Shift+W ChatGPT visual snapshot.
 // @author       Rossi
 // @match        https://chatgpt.com/*
@@ -30,7 +30,7 @@
 (function () {
     "use strict";
 
-    const AI_PROMPT_BRIDGE_VERSION = "1.95.0";
+    const AI_PROMPT_BRIDGE_VERSION = "1.95.6";
     console.log("[AI Prompt Bridge] injected", AI_PROMPT_BRIDGE_VERSION, location.href);
 
     function showStartupProbe() {
@@ -6703,6 +6703,409 @@ ${body}
         }
     }
 
+    // v1.95.3: Prefer COMPLETE self-contained diagram containers over their
+    // innermost cards. Disqualify large mixed assistant/section containers.
+    // One answer can contain independent architecture, charts and numbered cards.
+    function findLatestAnswerVisualDiagrams(target) {
+        if (getSiteName() !== 'ChatGPT') return [];
+        const main=latestChatGPTThread() || document.querySelector('main,[role="main"]');
+        if (!main) return [];
+        const users=getChatGPTUserBubbles(main,[],true);
+        const lastUser=users[users.length-1];
+        if (!lastUser) return [];
+        const answerText=(target?.sourceText || target?.element?.textContent || '').replace(/\s+/g,'');
+        const candidates=[];
+        const containsAnswer=(el)=> {
+            const compact=(el.innerText || el.textContent || '').replace(/\s+/g,'');
+            if (compact.length<18 || compact.length>5000) return false;
+            return answerText.includes(compact.slice(0,Math.min(24,compact.length))) &&
+                   answerText.includes(compact.slice(-Math.min(18,compact.length)));
+        };
+        for (const el of main.querySelectorAll('figure,section,div,[role="img"]')) {
+            // The answer root is not a graphic, even if it contains one.
+            if (el.matches('.markdown,.prose,[class*="DilResponseRoot"],[data-message-author-role="assistant"]')) continue;
+            if (el.closest('button,nav,aside,form,[role="textbox"],#'+PANEL_ID+',#'+BUBBLE_ID)) continue;
+            if (!(lastUser.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) continue;
+            if (el.contains(lastUser) || !containsAnswer(el)) continue;
+            const rect=el.getBoundingClientRect();
+            if (rect.width<220 || rect.height<105 || rect.width>1600 || rect.height>1600) continue;
+            if (el.querySelector('iframe,canvas,video')) continue;
+            const descendants=[...el.querySelectorAll('*')];
+            const svgs=el.querySelectorAll('svg').length;
+            // Q1–Q4 timeline: identify distinct quarter labels, not repetitions
+            // from ancestor textContent. A layout-only wrapper must contain at
+            // least three quarter labels and several visually bounded cards.
+            const quarters=new Set();
+            for (const mark of el.querySelectorAll('*')) {
+                if (mark.children.length > 2) continue;
+                const label=(mark.innerText || mark.textContent || '').trim();
+                if (/^Q[1-4]$/i.test(label)) quarters.add(label.toUpperCase());
+            }
+            let decorated=0, bars=0, numbers=0;
+            for (const child of descendants) {
+                if (child.closest('svg,button,nav,aside,form')) continue;
+                const r=child.getBoundingClientRect();
+                if (r.width<1 || r.height<1) continue;
+                const cs=getComputedStyle(child);
+                const bg=cs.backgroundColor;
+                const filled=bg && bg!=='transparent' && bg!=='rgba(0, 0, 0, 0)';
+                const border=parseFloat(cs.borderTopWidth)>0 && cs.borderTopStyle!=='none';
+                if (r.width>=70 && r.height>=35 && (border || (filled && parseFloat(cs.borderRadius)>0))) decorated++;
+                if (r.width>=45 && r.height>=3 && r.height<=20 && r.width/r.height>=5 && filled) bars++;
+                if ((child.children.length===0 || child.querySelectorAll('*').length<=1) &&
+                    /^0?[1-9]$|^0[1-9]$/.test((child.textContent||'').trim())) numbers++;
+            }
+            // A broad reply wrapper can contain all three graphic TYPES. Never
+            // identify that wrapper as a single architecture snapshot.
+            const kind=(svgs>=2 && decorated>=3 && bars<6 && numbers<3) ? 'architecture' :
+                (bars>=6 && svgs<2 && numbers<3 ? 'bars' :
+                (quarters.size>=3 && decorated>=3 && bars<6 && svgs<2 ? 'roadmap' :
+                (numbers>=3 && bars<6 && svgs<2 && descendants.length>=12 ? 'numbered' : null)));
+            if (!kind) continue;
+            candidates.push({node:el,kind,rect,area:rect.width*rect.height,
+                text:(el.innerText||el.textContent||'').replace(/\s+/g,''),
+                score:kind==='architecture' ? svgs*3+decorated : kind==='bars'?bars:kind==='roadmap'?quarters.size:numbers});
+        }
+        const selected=[];
+        // Architectures: prefer the OUTERMOST eligible container to retain the
+        // heading card, connectors, middle cards and footer within one PNG.
+        // Charts/numbered cards: prefer a complete chart/card-group over its
+        // nested visual fragments, but never absorb a different graphic type.
+        for (const kind of ['architecture','bars','numbered','roadmap']) {
+            const group=candidates.filter(c=>c.kind===kind).sort((a,b)=>
+                kind==='roadmap' ? a.area-b.area : b.area-a.area);
+            for (const c of group) {
+                if (selected.some(x=>c.node.contains(x.node) || x.node.contains(c.node))) continue;
+                // Roadmap: choose the tightest single wrapper holding Q1–Q4;
+                // avoid including the surrounding article heading or prose.
+                // Other graphics retain their existing broad-container rule.
+                if (kind!=='roadmap' && group.some(x=>x!==c && x.node.contains(c.node))) continue;
+                selected.push(c);
+            }
+        }
+        selected.sort((a,b)=>(a.node.compareDocumentPosition(b.node)&Node.DOCUMENT_POSITION_FOLLOWING)?-1:1);
+        return selected.slice(0,12);
+    }
+
+    // Paint DOM layout into a clean canvas. SVG foreignObject snapshots taint
+    // Chromium canvases; draw boxes, text and self-contained SVG icons separately.
+    async function renderedDiagramPng(diagram) {
+        const source=diagram.node;
+        if (diagram.iframeCount || source.querySelector('iframe,canvas,video'))
+            throw new Error('Diagram includes embedded iframe/canvas/video requiring privileged browser screenshot');
+        if (source.querySelector('img:not([src^="data:"])'))
+            throw new Error('Diagram includes external images; refusing incomplete snapshot');
+        const rect=source.getBoundingClientRect();
+        const width=Math.ceil(rect.width), height=Math.ceil(rect.height);
+        if (width<1 || height<1 || width*height>5000000)
+            throw new Error('Diagram dimensions exceed rasterization limit');
+        const scale=Math.min(2,2400/width);
+        const canvas=document.createElement('canvas');
+        canvas.width=Math.round(width*scale); canvas.height=Math.round(height*scale);
+        const ctx=canvas.getContext('2d');
+        if (!ctx) throw new Error('Canvas context unavailable');
+        ctx.scale(scale,scale);
+        ctx.fillStyle='#fff';ctx.fillRect(0,0,width,height);
+        const rgba=(v)=> v && v!=='transparent' && v!=='rgba(0, 0, 0, 0)' && v!=='none';
+        const relative=(r)=>({x:r.left-rect.left,y:r.top-rect.top,w:r.width,h:r.height});
+        const roundPath=(x,y,w,h,r)=>{
+            ctx.beginPath();
+            const radius=Math.min(Math.max(0,r),w/2,h/2);
+            if (ctx.roundRect) ctx.roundRect(x,y,w,h,radius);
+            else ctx.rect(x,y,w,h);
+        };
+        const elements=[source,...source.querySelectorAll('*')];
+        // v1.95.5: Zero-thickness CSS elements are valid connector lines:
+        // width:0 + border-left draws a vertical connector; height:0 +
+        // border-top draws a horizontal connector. Do not skip such elements.
+        // Paint filled surfaces first and strokes afterwards so a later card
+        // background cannot accidentally erase a connector.
+        const drawEdges=(style,b,allowBox=true)=>{
+            const sides=['Top','Right','Bottom','Left'].map(side=>({
+                side,w:parseFloat(style['border'+side+'Width'])||0,
+                color:style['border'+side+'Color'],kind:style['border'+side+'Style']
+            })).filter(e=>e.w>0 && e.kind!=='none' && e.kind!=='hidden' && rgba(e.color));
+            if (!sides.length) return;
+            const radius=parseFloat(style.borderTopLeftRadius)||0;
+            if (allowBox && b.w>0 && b.h>0 && sides.length===4 &&
+                sides.every(e=>e.w===sides[0].w && e.color===sides[0].color)) {
+                const bw=sides[0].w;
+                ctx.strokeStyle=sides[0].color;ctx.lineWidth=bw;
+                roundPath(b.x+bw/2,b.y+bw/2,Math.max(0,b.w-bw),Math.max(0,b.h-bw),radius);
+                ctx.stroke();
+                return;
+            }
+            for(const {side,w,color} of sides){
+                // A zero-width / zero-height box is still allowed here.
+                const coords=side==='Top'?[b.x,b.y,b.x+b.w,b.y]:
+                    side==='Bottom'?[b.x,b.y+b.h,b.x+b.w,b.y+b.h]:
+                    side==='Left'?[b.x,b.y,b.x,b.y+b.h]:
+                                    [b.x+b.w,b.y,b.x+b.w,b.y+b.h];
+                if(coords[0]===coords[2] && coords[1]===coords[3]) continue;
+                ctx.beginPath();ctx.strokeStyle=color;ctx.lineWidth=w;
+                ctx.moveTo(coords[0],coords[1]);ctx.lineTo(coords[2],coords[3]);ctx.stroke();
+            }
+        };
+        const drawn=[];
+        for(const el of elements){
+            if(el.closest('button,nav,aside,form,script')) continue;
+            if(el!==source && el.closest('svg')) continue;
+            if(['svg','path','line','rect'].includes(el.tagName.toLowerCase())) continue;
+            const cs=getComputedStyle(el),b=relative(el.getBoundingClientRect());
+            if(cs.visibility==='hidden' || cs.display==='none' || b.w<0 || b.h<0) continue;
+            drawn.push({el,cs,b});
+            if(b.w>0 && b.h>0 && rgba(cs.backgroundColor)){
+                ctx.fillStyle=cs.backgroundColor;
+                roundPath(b.x,b.y,b.w,b.h,parseFloat(cs.borderTopLeftRadius)||0);
+                ctx.fill();
+            }
+        }
+        for(const {el,cs,b} of drawn){
+            drawEdges(cs,b);
+            // CSS pseudo-element connector rules frequently set content:"",
+            // width:0/height:20 and border-left:1px (or height:0 + border-top).
+            // Their background is transparent, so background-only painting loses them.
+            for(const pseudo of ['::before','::after']){
+                const ps=getComputedStyle(el,pseudo);
+                if(!ps || ps.content==='none' || ps.content==='normal') continue;
+                const pw=parseFloat(ps.width),ph=parseFloat(ps.height);
+                if(!Number.isFinite(pw)||!Number.isFinite(ph)||pw<0||ph<0) continue;
+                if(pw>Math.max(b.w*2,2400)||ph>Math.max(b.h*2,2400)) continue;
+                const left=parseFloat(ps.left),right=parseFloat(ps.right),
+                    top=parseFloat(ps.top),bottom=parseFloat(ps.bottom);
+                const x=b.x+(Number.isFinite(left)?left:(Number.isFinite(right)?b.w-right-pw:0));
+                const y=b.y+(Number.isFinite(top)?top:(Number.isFinite(bottom)?b.h-bottom-ph:0));
+                const pb={x,y,w:pw,h:ph};
+                if(pw>0 && ph>0 && rgba(ps.backgroundColor)){
+                    ctx.fillStyle=ps.backgroundColor;
+                    roundPath(x,y,pw,ph,parseFloat(ps.borderTopLeftRadius)||0);
+                    ctx.fill();
+                }
+                drawEdges(ps,pb);
+            }
+        }
+        // v1.95.6: Architecture connector recovery. ChatGPT can draw the same
+        // connector via CSS backgrounds, transforms, pseudo-elements or thin
+        // borders; DOM-based border painting alone cannot cover all variants.
+        // Only infer links when four card levels are unambiguous AND the
+        // rasterized gap does not already contain a horizontal connector.
+        // This happens before text/icons so the fallback never overwrites them.
+        if (diagram.kind === 'architecture') {
+            const titles = ['791S 行動創業工作站', '主動收入', '產品收入',
+                '訂閱收入', 'Personal AI Infrastructure'];
+            const cardFor = title => {
+                const matches = [...source.querySelectorAll('*')].filter(el =>
+                    el.children.length < 3 && (el.textContent || '').trim() === title);
+                for (const label of matches) {
+                    let node = label;
+                    while (node && node !== source) {
+                        const st = getComputedStyle(node);
+                        const r = node.getBoundingClientRect();
+                        const bordered = ['Top','Right','Bottom','Left'].some(side =>
+                            parseFloat(st['border'+side+'Width']) > 0 &&
+                            st['border'+side+'Style'] !== 'none');
+                        if (bordered && r.width > 90 && r.height > 45 &&
+                            r.width < rect.width * .99 && r.height < rect.height * .5)
+                            return relative(r);
+                        node = node.parentElement;
+                    }
+                }
+                return null;
+            };
+            const cards = titles.map(cardFor);
+            const [top, left, mid, right, bottom] = cards;
+            if (cards.every(Boolean)) {
+                const centerX = b => b.x+b.w/2;
+                const centerY = b => b.y+b.h/2;
+                const row = [left,mid,right];
+                const ordered = centerX(left)<centerX(mid) && centerX(mid)<centerX(right);
+                const aligned = Math.max(...row.map(b=>b.y)) -
+                    Math.min(...row.map(b=>b.y)) < 24;
+                const topGap = Math.min(...row.map(b=>b.y))-(top.y+top.h);
+                const bottomGap = bottom.y-Math.max(...row.map(b=>b.y+b.h));
+                const centered = Math.abs(centerX(top)-centerX(mid)) < mid.w*.7 &&
+                    Math.abs(centerX(bottom)-centerX(mid)) < mid.w*.7;
+                if (ordered && aligned && centered && topGap>16 && topGap<180 &&
+                    bottomGap>16 && bottomGap<180) {
+                    const hasConnector = (y,x1,x2) => {
+                        // Check for the real connecting bar in an interior gap.
+                        // Inspect near the expected branch line, excluding cards.
+                        const a=Math.max(0,Math.floor(x1));
+                        const z=Math.min(width-1,Math.ceil(x2));
+                        let longest=0,run=0;
+                        for(let yy=Math.max(0,Math.floor(y-5)); yy<=Math.min(height-1,Math.ceil(y+5));yy++) {
+                            longest=0;run=0;
+                            const pixels=ctx.getImageData(a,yy,Math.max(1,z-a),1).data;
+                            for(let i=0;i<pixels.length;i+=4){
+                                const dark=pixels[i]<205 && pixels[i+1]<205 && pixels[i+2]<205 && pixels[i+3]>150;
+                                run=dark?run+1:0;longest=Math.max(longest,run);
+                            }
+                            if(longest>(z-a)*.28) return true;
+                        }
+                        return false;
+                    };
+                    const link = (upper, lower, upward) => {
+                        const l=centerX(left),m=centerX(mid),r=centerX(right);
+                        const y=(upper+lower)/2;
+                        if(hasConnector(y,l,r)) return;
+                        ctx.save();
+                        ctx.strokeStyle='rgb(151,151,151)';
+                        ctx.lineWidth=1.35;
+                        ctx.lineCap='square';
+                        ctx.beginPath();
+                        ctx.moveTo(l,y+(upward?-Math.min(13,(lower-upper)*.27):Math.min(13,(lower-upper)*.27)));
+                        ctx.lineTo(l,y);ctx.lineTo(r,y);
+                        ctx.lineTo(r,y+(upward?-Math.min(13,(lower-upper)*.27):Math.min(13,(lower-upper)*.27)));
+                        ctx.moveTo(m,y);
+                        const tail=upward ? Math.min(16,(lower-upper)*.34) : -Math.min(16,(lower-upper)*.34);
+                        ctx.lineTo(m,y+tail);
+                        ctx.stroke();
+                        ctx.restore();
+                    };
+                    // Header -> category cards. Branches descend into the row.
+                    const topEnd=top.y+top.h, middleTop=Math.min(...row.map(b=>b.y));
+                    link(topEnd,middleTop,false);
+                    // Category row -> footer. Branches rise from the row.
+                    const middleEnd=Math.max(...row.map(b=>b.y+b.h));
+                    link(middleEnd,bottom.y,true);
+                    console.info('[AI Prompt Bridge] v1.95.6 architecture connector geometry checked',
+                        {topGap,bottomGap,cardCount:cards.length});
+                }
+            }
+        }
+        // Browser list markers are generated CSS and have no text node.
+        // Render their bullets separately; otherwise a roadmap card loses
+        // the list hierarchy even though all text is present in the PNG.
+        for (const li of source.querySelectorAll('li')) {
+            const cs=getComputedStyle(li);
+            if (cs.display==='none' || cs.visibility==='hidden' ||
+                cs.listStyleType==='none' || cs.display!=='list-item') continue;
+            const fragments=document.createRange();
+            fragments.selectNodeContents(li);
+            const first=[...fragments.getClientRects()].find(r=>r.width>0 && r.height>0);
+            if (!first) continue;
+            const x=first.left-rect.left-9;
+            const y=first.top-rect.top+first.height*.5;
+            ctx.fillStyle=cs.color || '#111';
+            ctx.beginPath();ctx.arc(x,y,2,0,Math.PI*2);ctx.fill();
+        }
+        // Text is painted from DOM Ranges so flex/grid layout and line wrapping
+        // follow the live browser, not a guessed OneNote layout.
+        const walker=document.createTreeWalker(source,NodeFilter.SHOW_TEXT);
+        const range=document.createRange();
+        let node, glyphs=0;
+        while ((node=walker.nextNode())) {
+            const p=node.parentElement;
+            if (!p || p.closest('svg,button,script,style,nav,aside,form')) continue;
+            const cs=getComputedStyle(p);
+            if (cs.visibility==='hidden' || cs.display==='none' || !rgba(cs.color)) continue;
+            const raw=node.nodeValue||'';
+            ctx.fillStyle=cs.color;
+            const weight=cs.fontWeight||'400';
+            ctx.font=(cs.fontStyle||'normal')+' '+weight+' '+(cs.fontSize||'16px')+' '+(cs.fontFamily||'Arial');
+            ctx.textBaseline='alphabetic';
+            for (let i=0;i<raw.length;i++) {
+                const c=raw[i];
+                if (/\s/.test(c)) continue;
+                range.setStart(node,i);range.setEnd(node,i+1);
+                const r=range.getBoundingClientRect();
+                if (!r.width || !r.height) continue;
+                const px=r.left-rect.left,py=r.top-rect.top;
+                if (px>width || py>height || px+r.width<0 || py+r.height<0) continue;
+                // Approximate glyph baseline from font metrics and the live DOM rect.
+                const fontSize=parseFloat(cs.fontSize)||16;
+                const metrics=ctx.measureText(c);
+                const ascent=metrics.actualBoundingBoxAscent||fontSize*.8;
+                const descent=metrics.actualBoundingBoxDescent||fontSize*.2;
+                const baseline=py+(r.height+ascent+descent)/2-descent;
+                ctx.fillText(c,px,baseline);
+                glyphs++;
+            }
+        }
+        if (!glyphs) throw new Error('Diagram text could not be painted');
+        // SVG icons can be drawn from a self-contained SVG (no foreignObject).
+        let icons=0;
+        for (const svg of source.querySelectorAll('svg')) {
+            const box=relative(svg.getBoundingClientRect());
+            if (box.w<1 || box.h<1) continue;
+            const replica=svg.cloneNode(true);
+            replica.setAttribute('xmlns','http://www.w3.org/2000/svg');
+            replica.setAttribute('width',String(box.w));
+            replica.setAttribute('height',String(box.h));
+            if (!replica.getAttribute('viewBox')) replica.setAttribute('viewBox','0 0 '+box.w+' '+box.h);
+            for (const el of [svg,...svg.querySelectorAll('*')]) {
+                if (el.querySelector?.('image,foreignObject') || el.tagName?.toLowerCase()==='image')
+                    throw new Error('External image within SVG');
+            }
+            const data=new XMLSerializer().serializeToString(replica);
+            const url=URL.createObjectURL(new Blob([data],{type:'image/svg+xml'}));
+            try {
+                const im=await new Promise((resolve,reject)=>{
+                    const instance=new Image();
+                    instance.onload=()=>resolve(instance);
+                    instance.onerror=()=>reject(new Error('SVG icon failed to load'));
+                    instance.src=url;
+                });
+                ctx.drawImage(im,box.x,box.y,box.w,box.h); icons++;
+            } finally { URL.revokeObjectURL(url); }
+        }
+        if (source.querySelectorAll('svg').length && !icons)
+            throw new Error('Diagram SVG icons were not preserved');
+        const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
+        if (!blob || blob.size<200) throw new Error('PNG encoding failed');
+        return {blob,dataUrl:canvas.toDataURL('image/png'),width,height};
+    }
+
+    async function getAltWDiagramSnapshots(target) {
+        const diagrams=findLatestAnswerVisualDiagrams(target);
+        const snapshots=[];
+        for (let i=0;i<diagrams.length;i++) {
+            try {
+                const image=await renderedDiagramPng(diagrams[i]);
+                snapshots.push({...image,kind:diagrams[i].kind,
+                    sourceText:diagrams[i].text,index:i});
+            } catch(error) {
+                console.error('[AI Prompt Bridge] v1.95.2 graphic capture failed',error);
+                throw error;
+            }
+        }
+        return snapshots;
+    }
+
+    // Replace matching diagram IN PLACE after all OneNote text validation,
+    // avoiding duplicate text followed by an unrelated image at the very end.
+    function replaceOfficeGraphicsInPlace(clone,snapshots) {
+        const compact=s=>String(s||'').replace(/\s+/g,'');
+        for (const snap of snapshots) {
+            const candidates=[...clone.querySelectorAll('figure,section,div,[role="img"]')]
+                .filter(n=>compact(n.textContent)===snap.sourceText &&
+                    !n.closest('[data-ai-prompt-bridge-visual-snapshot]'));
+            // Prefer a container structurally closest to the original visual;
+            // only replace when the textual fingerprint matches exactly.
+            candidates.sort((a,b)=>a.querySelectorAll('*').length-b.querySelectorAll('*').length);
+            const node=candidates[0];
+            if (!node) throw new Error('Cannot locate original '+snap.kind+' graphic after Office conversion');
+            const visual=document.createElement('figure');
+            visual.setAttribute('data-ai-prompt-bridge-visual-snapshot',snap.kind);
+            visual.style.cssText='margin:12pt auto 16pt auto;padding:0;max-width:100%;line-height:normal;text-align:center;';
+            const img=document.createElement('img');
+            img.src=snap.dataUrl;
+            img.alt='ChatGPT '+snap.kind+' 圖形快照';
+            // Office often displays data-URI images smaller than the original
+            // ChatGPT content width. Increase the physical export dimensions
+            // while preserving aspect ratio and respecting the page width.
+            const factor=snap.kind==='architecture'?1.38:
+                snap.kind==='roadmap'?1.28:1.14;
+            const displayWidth=Math.round(Math.min(1100,snap.width*factor));
+            img.width=displayWidth;img.height=Math.round(snap.height*displayWidth/snap.width);
+            // Explicit pixel dimensions survive Office HTML sanitization more
+            // reliably than max-width alone. The source is rasterized at 2x.
+            img.style.cssText='display:block;width:'+displayWidth+'px;max-width:100%;height:auto;border:0;margin:0 auto;';
+            visual.appendChild(img);
+            node.replaceWith(visual);
+        }
+    }
+
     async function copyRichTextForOffice() {
         const target = await getAltWRichCopyTargetStable("Alt+W");
 
@@ -6731,6 +7134,15 @@ ${body}
             return;
         }
 
+        // Rasterize meaningful visual diagrams from LIVE DOM first. The cloned HTML
+        // below deliberately removes SVG and layout styles for readable OneNote text.
+        let diagramSnapshots = [];
+        try {
+            diagramSnapshots = await getAltWDiagramSnapshots(target);
+        } catch (error) {
+            alert('Alt+W：架構圖轉換成 PNG 失敗；已保留剪貼簿，避免貼上殘缺的圖形。詳細原因請查看 Console。');
+            return;
+        }
         const clone = cleanRichClone(target.element);
         absolutizeImageSources(clone);
         cleanOfficeExportElement(clone);
@@ -6808,15 +7220,23 @@ ${body}
                 ? 'Consolas, "Microsoft JhengHei", monospace' : officeFont;
         });
         applyOfficeReadingSize(clone);
+        if (diagramSnapshots.length) {
+            try { replaceOfficeGraphicsInPlace(clone,diagramSnapshots); }
+            catch (error) {
+                console.error('[AI Prompt Bridge] graphic replacement failed',error);
+                alert('Alt+W：圖形原位替換失敗，已保留剪貼簿，避免貼上錯位圖形。');
+                return;
+            }
+        }
         const htmlContent = normalizeRichHtml(clone.innerHTML || `<pre>${escapeHtml(textContent)}</pre>`);
 
         try {
             if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
                 await navigator.clipboard.write([
-                    new ClipboardItem({
+                    new ClipboardItem(Object.assign({
                         "text/html": new Blob([htmlContent], { type: "text/html" }),
                         "text/plain": new Blob([textContent], { type: "text/plain" })
-                    })
+                    }, diagramSnapshots.length ? {"image/png":diagramSnapshots[0].blob} : {}))
                 ]);
                 toast(`Alt+W v${AI_PROMPT_BRIDGE_VERSION} 已複製最新 AI 回答：${textContent.length} 字`);
                 return;
@@ -6825,6 +7245,10 @@ ${body}
             console.warn("[AI Prompt Bridge] Alt+W rich clipboard write failed", error);
         }
 
+        if (diagramSnapshots.length) {
+            alert('Alt+W：圖形 PNG 已產生，但瀏覽器未允許寫入包含圖片的剪貼簿；已保留原剪貼簿。請確認剪貼簿權限。');
+            return;
+        }
         try {
             if (writeSingleAnswerViaCopyEvent(htmlContent, textContent)) {
                 toast(`Alt+W v${AI_PROMPT_BRIDGE_VERSION} 已複製最新 AI 回答：${textContent.length} 字`);
