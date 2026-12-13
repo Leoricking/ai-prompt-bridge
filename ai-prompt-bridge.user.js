@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AI Prompt Bridge
 // @namespace    https://ai-prompt-bridge.local/ai-prompt-bridge
-// @version      1.95.6
+// @version      1.95.9
 // @description  Cross-AI prompt bridge for ChatGPT, Gemini, Claude, DeepSeek, Qwen, Perplexity and Cursor workflows. Dual Alt+W modes: editable OneNote readable export and Alt+Shift+W ChatGPT visual snapshot.
 // @author       Rossi
 // @match        https://chatgpt.com/*
@@ -30,7 +30,7 @@
 (function () {
     "use strict";
 
-    const AI_PROMPT_BRIDGE_VERSION = "1.95.6";
+    const AI_PROMPT_BRIDGE_VERSION = "1.95.9";
     console.log("[AI Prompt Bridge] injected", AI_PROMPT_BRIDGE_VERSION, location.href);
 
     function showStartupProbe() {
@@ -6728,7 +6728,12 @@ ${body}
             if (!(lastUser.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) continue;
             if (el.contains(lastUser) || !containsAnswer(el)) continue;
             const rect=el.getBoundingClientRect();
-            if (rect.width<220 || rect.height<105 || rect.width>1600 || rect.height>1600) continue;
+            // v1.95.9: an interactive checklist may be taller than ordinary charts.
+            const checkboxCount=el.querySelectorAll('input[type="checkbox"],[role="checkbox"],[aria-checked]').length;
+            const headingChecklist=/Checklist|檢查清單|待辦清單/i.test((el.textContent||'').slice(0,240));
+            const checklistCandidate=checkboxCount>=4 || (headingChecklist && el.querySelectorAll('svg').length>=4);
+            if (rect.width<220 || rect.height<105 || rect.width>1600 ||
+                rect.height>(checklistCandidate?3400:1600)) continue;
             if (el.querySelector('iframe,canvas,video')) continue;
             const descendants=[...el.querySelectorAll('*')];
             const svgs=el.querySelectorAll('svg').length;
@@ -6755,15 +6760,30 @@ ${body}
                 if ((child.children.length===0 || child.querySelectorAll('*').length<=1) &&
                     /^0?[1-9]$|^0[1-9]$/.test((child.textContent||'').trim())) numbers++;
             }
-            // A broad reply wrapper can contain all three graphic TYPES. Never
-            // identify that wrapper as a single architecture snapshot.
-            const kind=(svgs>=2 && decorated>=3 && bars<6 && numbers<3) ? 'architecture' :
+            // v1.95.8: vertically stacked flow cards joined by standalone down
+            // arrows must not be classified as a multi-column architecture.
+            // Check leaf-level arrows to avoid counting a large ancestor twice.
+            const arrows = [...el.querySelectorAll('*')].filter(n =>
+                n.children.length === 0 && /^[\s↓⬇⇩⇣]+$/.test(n.textContent || '') &&
+                /[↓⬇⇩⇣]/.test(n.textContent || '')).length;
+            const kind=(checklistCandidate && (headingChecklist || checkboxCount>=6) &&
+                bars<6 && quarters.size<3) ? 'checklist' :
+                (arrows>=2 && decorated>=3 && bars<6 && quarters.size<3) ? 'flow' :
+                (svgs>=2 && decorated>=3 && bars<6 && numbers<3) ? 'architecture' :
                 (bars>=6 && svgs<2 && numbers<3 ? 'bars' :
                 (quarters.size>=3 && decorated>=3 && bars<6 && svgs<2 ? 'roadmap' :
                 (numbers>=3 && bars<6 && svgs<2 && descendants.length>=12 ? 'numbered' : null)));
             if (!kind) continue;
+            // Fingerprint the *exportable* diagram content, not its action
+            // buttons. Office cleanup removes those controls; including their
+            // labels in this fingerprint made an otherwise valid PNG impossible
+            // to replace and misleadingly reported a failed graphic.
+            const copy=el.cloneNode(true);
+            copy.querySelectorAll('button,nav,aside,form,script,style,'+
+                '[data-testid*="copy-turn-action"],[data-testid*="composer"]').forEach(n=>n.remove());
+            const fingerprint=(copy.textContent||'').replace(/\s+/g,'');
             candidates.push({node:el,kind,rect,area:rect.width*rect.height,
-                text:(el.innerText||el.textContent||'').replace(/\s+/g,''),
+                text:fingerprint,checklistTitle:headingChecklist,
                 score:kind==='architecture' ? svgs*3+decorated : kind==='bars'?bars:kind==='roadmap'?quarters.size:numbers});
         }
         const selected=[];
@@ -6771,15 +6791,16 @@ ${body}
         // heading card, connectors, middle cards and footer within one PNG.
         // Charts/numbered cards: prefer a complete chart/card-group over its
         // nested visual fragments, but never absorb a different graphic type.
-        for (const kind of ['architecture','bars','numbered','roadmap']) {
+        for (const kind of ['checklist','flow','architecture','bars','numbered','roadmap']) {
             const group=candidates.filter(c=>c.kind===kind).sort((a,b)=>
-                kind==='roadmap' ? a.area-b.area : b.area-a.area);
+                kind==='checklist' ? ((b.checklistTitle?1:0)-(a.checklistTitle?1:0) || a.area-b.area) :
+                (kind==='roadmap' || kind==='flow') ? a.area-b.area : b.area-a.area);
             for (const c of group) {
                 if (selected.some(x=>c.node.contains(x.node) || x.node.contains(c.node))) continue;
                 // Roadmap: choose the tightest single wrapper holding Q1–Q4;
                 // avoid including the surrounding article heading or prose.
                 // Other graphics retain their existing broad-container rule.
-                if (kind!=='roadmap' && group.some(x=>x!==c && x.node.contains(c.node))) continue;
+                if (!['roadmap','checklist'].includes(kind) && group.some(x=>x!==c && x.node.contains(c.node))) continue;
                 selected.push(c);
             }
         }
@@ -6973,6 +6994,29 @@ ${body}
                 }
             }
         }
+        // v1.95.9: Native checkboxes and aria-role checkboxes may be painted
+        // entirely by the browser or via CSS, so DOM text/range painting loses
+        // their circles. Draw the current checked state explicitly for checklists.
+        if (diagram.kind === 'checklist') {
+            for (const control of source.querySelectorAll('input[type="checkbox"],[role="checkbox"],[aria-checked]')) {
+                const r=control.getBoundingClientRect();
+                if (r.width<4 || r.height<4) continue;
+                const b=relative(r),rad=Math.min(b.w,b.h,16)/2;
+                const cx=b.x+b.w/2,cy=b.y+b.h/2;
+                const checked=control.checked===true || control.getAttribute('aria-checked')==='true';
+                ctx.save();ctx.lineWidth=1.15;
+                ctx.strokeStyle=checked?'#2379c7':'#aeb8c3';
+                ctx.fillStyle=checked?'#2379c7':'#ffffff';
+                ctx.beginPath();ctx.arc(cx,cy,rad,0,Math.PI*2);ctx.fill();ctx.stroke();
+                if (checked) {
+                    ctx.strokeStyle='#fff';ctx.lineWidth=1.6;ctx.lineCap='round';
+                    ctx.beginPath();ctx.moveTo(cx-rad*.55,cy);
+                    ctx.lineTo(cx-rad*.12,cy+rad*.36);
+                    ctx.lineTo(cx+rad*.58,cy-rad*.42);ctx.stroke();
+                }
+                ctx.restore();
+            }
+        }
         // Browser list markers are generated CSS and have no text node.
         // Render their bullets separately; otherwise a roadmap card loses
         // the list hierarchy even though all text is present in the PNG.
@@ -6996,7 +7040,8 @@ ${body}
         let node, glyphs=0;
         while ((node=walker.nextNode())) {
             const p=node.parentElement;
-            if (!p || p.closest('svg,button,script,style,nav,aside,form')) continue;
+            if (!p || p.closest('svg,script,style,nav,aside,form') ||
+                (p.closest('button') && !(diagram.kind==='checklist' && p.closest('button[role="checkbox"],button[aria-checked]')))) continue;
             const cs=getComputedStyle(p);
             if (cs.visibility==='hidden' || cs.display==='none' || !rgba(cs.color)) continue;
             const raw=node.nodeValue||'';
@@ -7047,10 +7092,14 @@ ${body}
                     instance.src=url;
                 });
                 ctx.drawImage(im,box.x,box.y,box.w,box.h); icons++;
+            } catch (error) {
+                // Report an incomplete icon, but preserve the other cards,
+                // their arrows, and all editable answer text.
+                console.warn('[AI Prompt Bridge] SVG icon omitted',error);
             } finally { URL.revokeObjectURL(url); }
         }
         if (source.querySelectorAll('svg').length && !icons)
-            throw new Error('Diagram SVG icons were not preserved');
+            console.warn('[AI Prompt Bridge] no SVG icons painted in visual block');
         const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
         if (!blob || blob.size<200) throw new Error('PNG encoding failed');
         return {blob,dataUrl:canvas.toDataURL('image/png'),width,height};
@@ -7059,17 +7108,19 @@ ${body}
     async function getAltWDiagramSnapshots(target) {
         const diagrams=findLatestAnswerVisualDiagrams(target);
         const snapshots=[];
+        const failures=[];
         for (let i=0;i<diagrams.length;i++) {
             try {
                 const image=await renderedDiagramPng(diagrams[i]);
                 snapshots.push({...image,kind:diagrams[i].kind,
-                    sourceText:diagrams[i].text,index:i});
+                    sourceNode:diagrams[i].node,sourceText:diagrams[i].text,index:i});
             } catch(error) {
-                console.error('[AI Prompt Bridge] v1.95.2 graphic capture failed',error);
-                throw error;
+                console.warn('[AI Prompt Bridge] v1.95.8 visual block unavailable',
+                    {kind:diagrams[i].kind,index:i,error});
+                failures.push({kind:diagrams[i].kind,index:i,reason:String(error?.message||error),preview:diagrams[i].text.slice(0,60)});
             }
         }
-        return snapshots;
+        return {snapshots,failures};
     }
 
     // Replace matching diagram IN PLACE after all OneNote text validation,
@@ -7077,13 +7128,29 @@ ${body}
     function replaceOfficeGraphicsInPlace(clone,snapshots) {
         const compact=s=>String(s||'').replace(/\s+/g,'');
         for (const snap of snapshots) {
-            const candidates=[...clone.querySelectorAll('figure,section,div,[role="img"]')]
-                .filter(n=>compact(n.textContent)===snap.sourceText &&
-                    !n.closest('[data-ai-prompt-bridge-visual-snapshot]'));
-            // Prefer a container structurally closest to the original visual;
-            // only replace when the textual fingerprint matches exactly.
+            // Stable source-to-clone anchor survives Office removal of checkbox
+            // controls, Copy buttons, SVG icons, and their textual fingerprints.
+            const anchored=[...clone.querySelectorAll('[data-apb-visual-anchor]')]
+                .find(n=>n.getAttribute('data-apb-visual-anchor')===String(snap.index));
+            const all=[...clone.querySelectorAll('figure,section,div,[role="img"]')]
+                .filter(n=>!n.closest('[data-ai-prompt-bridge-visual-snapshot]'));
+            // Exact normalized text first. Handle the rare case where the Office
+            // cleaner removes a small action label within the visual by requiring
+            // BOTH the beginning and ending of the meaningful fingerprint and
+            // a close total character count. Never replace a whole reply.
+            const exact=all.filter(n=>compact(n.textContent)===snap.sourceText);
+            const prefix=snap.sourceText.slice(0,Math.min(26,snap.sourceText.length));
+            const suffix=snap.sourceText.slice(-Math.min(26,snap.sourceText.length));
+            const near=all.filter(n=>{
+                const text=compact(n.textContent);
+                return snap.sourceText.length>=40 && text.length>=30 &&
+                    text.length<=snap.sourceText.length*1.12 &&
+                    text.length>=snap.sourceText.length*.76 &&
+                    text.startsWith(prefix) && text.endsWith(suffix);
+            });
+            const candidates=exact.length?exact:near;
             candidates.sort((a,b)=>a.querySelectorAll('*').length-b.querySelectorAll('*').length);
-            const node=candidates[0];
+            const node=anchored || candidates[0];
             if (!node) throw new Error('Cannot locate original '+snap.kind+' graphic after Office conversion');
             const visual=document.createElement('figure');
             visual.setAttribute('data-ai-prompt-bridge-visual-snapshot',snap.kind);
@@ -7137,13 +7204,34 @@ ${body}
         // Rasterize meaningful visual diagrams from LIVE DOM first. The cloned HTML
         // below deliberately removes SVG and layout styles for readable OneNote text.
         let diagramSnapshots = [];
+        let diagramFailures = [];
         try {
-            diagramSnapshots = await getAltWDiagramSnapshots(target);
+            const captured = await getAltWDiagramSnapshots(target);
+            diagramSnapshots = captured.snapshots;
+            diagramFailures = captured.failures;
         } catch (error) {
-            alert('Alt+W：架構圖轉換成 PNG 失敗；已保留剪貼簿，避免貼上殘缺的圖形。詳細原因請查看 Console。');
-            return;
+            // Never let the visual detector itself prevent copying valid text.
+            console.error('[AI Prompt Bridge] visual detection failed',error);
+            diagramFailures = [{kind:'unknown',reason:String(error)}];
         }
-        const clone = cleanRichClone(target.element);
+        // Temporarily label LIVE source containers before cloning. The marker
+        // is removed immediately; no page appearance or checkbox state changes.
+        const tagged=[];
+        let clone;
+        try {
+            for (const snap of diagramSnapshots) {
+                if (!snap.sourceNode || !target.element.contains(snap.sourceNode)) continue;
+                const node=snap.sourceNode;
+                tagged.push([node,node.getAttribute('data-apb-visual-anchor')]);
+                node.setAttribute('data-apb-visual-anchor',String(snap.index));
+            }
+            clone=cleanRichClone(target.element);
+        } finally {
+            for (const [node,previous] of tagged) {
+                if (previous===null) node.removeAttribute('data-apb-visual-anchor');
+                else node.setAttribute('data-apb-visual-anchor',previous);
+            }
+        }
         absolutizeImageSources(clone);
         cleanOfficeExportElement(clone);
         const textContent = richElementToPlainText(clone);
@@ -7221,13 +7309,22 @@ ${body}
         });
         applyOfficeReadingSize(clone);
         if (diagramSnapshots.length) {
-            try { replaceOfficeGraphicsInPlace(clone,diagramSnapshots); }
-            catch (error) {
-                console.error('[AI Prompt Bridge] graphic replacement failed',error);
-                alert('Alt+W：圖形原位替換失敗，已保留剪貼簿，避免貼上錯位圖形。');
-                return;
+            const usable=[];
+            for (const snap of diagramSnapshots) {
+                try { replaceOfficeGraphicsInPlace(clone,[snap]); usable.push(snap); }
+                catch (error) {
+                    console.warn('[AI Prompt Bridge] graphic replacement omitted',snap.kind,error);
+                    diagramFailures.push({kind:snap.kind,reason:String(error?.message||error),preview:snap.sourceText.slice(0,60)});
+                }
             }
+            diagramSnapshots=usable;
         }
+        // Diagnostics are actionable without requiring users to guess which
+        // card failed. This is intentionally informational; readable content
+        // is still exported even when a graphic cannot be captured.
+        const graphicFailureMessage = () => diagramFailures.slice(0,3).map(f =>
+            `${f.kind||'unknown'}：${String(f.reason||'unknown').slice(0,110)}${f.preview?' ['+f.preview.slice(0,28)+']':''}`
+        ).join('\n');
         const htmlContent = normalizeRichHtml(clone.innerHTML || `<pre>${escapeHtml(textContent)}</pre>`);
 
         try {
@@ -7239,6 +7336,7 @@ ${body}
                     }, diagramSnapshots.length ? {"image/png":diagramSnapshots[0].blob} : {}))
                 ]);
                 toast(`Alt+W v${AI_PROMPT_BRIDGE_VERSION} 已複製最新 AI 回答：${textContent.length} 字`);
+                if (diagramFailures.length) alert(`Alt+W 已複製文字及可用圖片，但 ${diagramFailures.length} 個圖形未能完整保留。\n${graphicFailureMessage()}\n詳細資訊亦已寫入 Console。`);
                 return;
             }
         } catch (error) {
@@ -7246,12 +7344,14 @@ ${body}
         }
 
         if (diagramSnapshots.length) {
-            alert('Alt+W：圖形 PNG 已產生，但瀏覽器未允許寫入包含圖片的剪貼簿；已保留原剪貼簿。請確認剪貼簿權限。');
-            return;
+            // The HTML already embeds PNG as data URIs; try clipboard copy
+            // event if ClipboardItem(image/png) is rejected by Opera.
+            console.warn('[AI Prompt Bridge] PNG clipboard API unavailable; trying HTML copy event');
         }
         try {
             if (writeSingleAnswerViaCopyEvent(htmlContent, textContent)) {
                 toast(`Alt+W v${AI_PROMPT_BRIDGE_VERSION} 已複製最新 AI 回答：${textContent.length} 字`);
+                if (diagramFailures.length) alert(`Alt+W 已複製文字及可用圖片，但 ${diagramFailures.length} 個圖形未能完整保留。\n${graphicFailureMessage()}\n詳細資訊亦已寫入 Console。`);
                 return;
             }
         } catch (error) {
