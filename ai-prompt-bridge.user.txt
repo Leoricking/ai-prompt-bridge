@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AI Prompt Bridge
 // @namespace    https://ai-prompt-bridge.local/ai-prompt-bridge
-// @version      1.95.9
+// @version      1.96.1
 // @description  Cross-AI prompt bridge for ChatGPT, Gemini, Claude, DeepSeek, Qwen, Perplexity and Cursor workflows. Dual Alt+W modes: editable OneNote readable export and Alt+Shift+W ChatGPT visual snapshot.
 // @author       Rossi
 // @match        https://chatgpt.com/*
@@ -30,7 +30,7 @@
 (function () {
     "use strict";
 
-    const AI_PROMPT_BRIDGE_VERSION = "1.95.9";
+    const AI_PROMPT_BRIDGE_VERSION = "1.96.1";
     console.log("[AI Prompt Bridge] injected", AI_PROMPT_BRIDGE_VERSION, location.href);
 
     function showStartupProbe() {
@@ -5212,6 +5212,16 @@
                 return;
             }
 
+            if (tag === "table") {
+                // The HTML clipboard keeps an editable table. The plain text
+                // flavor must retain columns rather than flatten every cell.
+                const tableLines = [...node.querySelectorAll('tr')].map(row =>
+                    [...row.querySelectorAll('th,td')]
+                        .map(cell => cleanExportText(cell.textContent || '').replace(/\s+/g,' ').trim())
+                        .join('\t'));
+                lines.push('\n' + tableLines.join('\n') + '\n');
+                return;
+            }
             if (tag === "a") {
                 const text = normalizeText(node.innerText || node.textContent || "");
                 const href = node.getAttribute("href") || "";
@@ -6735,6 +6745,15 @@ ${body}
             if (rect.width<220 || rect.height<105 || rect.width>1600 ||
                 rect.height>(checklistCandidate?3400:1600)) continue;
             if (el.querySelector('iframe,canvas,video')) continue;
+            // v1.96.0: structured tables are editable content, NEVER a raster
+            // snapshot. An ancestor containing a real data table must not be
+            // selected as an architecture/chart and swallow its table cells.
+            if ([...el.querySelectorAll('table')].some(t => t.querySelectorAll('tr').length >= 2)) continue;
+            // Interactive calculators contain controls and sometimes remote
+            // icons. The old SVG+border heuristic mislabeled them architecture
+            // and then rejected them due to external image assets. Preserve
+            // their text/HTML instead of claiming they were a failed diagram.
+            if (el.querySelector('input[type="range"],input[type="number"],[role="slider"],select')) continue;
             const descendants=[...el.querySelectorAll('*')];
             const svgs=el.querySelectorAll('svg').length;
             // Q1–Q4 timeline: identify distinct quarter labels, not repetitions
@@ -6745,6 +6764,37 @@ ${body}
                 if (mark.children.length > 2) continue;
                 const label=(mark.innerText || mark.textContent || '').trim();
                 if (/^Q[1-4]$/i.test(label)) quarters.add(label.toUpperCase());
+            }
+            // v1.96.1: these are 3 *two-column large color panels*, not
+            // skinny progress bars. The old 3..20px bar test misses them.
+            // Recognize only the specific intact three-split pacing component
+            // so normal prose, tables and other card layouts stay editable.
+            const sourceWords=(el.textContent||'');
+            const pacingLabels=/Pacing Strategy|三種配速策略/i.test(sourceWords) &&
+                /Positive Split|正分段/i.test(sourceWords) &&
+                /Even Split|均速/i.test(sourceWords) &&
+                /Negative Split|負分段/i.test(sourceWords);
+            const pacingTiles=[];
+            if(pacingLabels) for(const child of descendants){
+                if(child.closest('button,nav,aside,form,svg')) continue;
+                const r=child.getBoundingClientRect(), st=getComputedStyle(child);
+                const bg=st.backgroundColor;
+                if(r.width>=65 && r.height>=27 && r.height<=130 &&
+                    r.width/r.height>=1.7 && bg &&
+                    bg!=='transparent' && bg!=='rgba(0, 0, 0, 0)' &&
+                    !/^rgb\(255, 255, 255\)$/.test(bg))
+                    pacingTiles.push({r,bg});
+            }
+            let pacingPairs=0;
+            if(pacingTiles.length>=6){
+                const rows=[];
+                for(const t of pacingTiles){
+                    let row=rows.find(row=>Math.abs(row[0].r.top-t.r.top)<12);
+                    if(!row){row=[];rows.push(row)}
+                    row.push(t);
+                }
+                pacingPairs=rows.filter(row=>row.length>=2 &&
+                    row.some(a=>row.some(b=>a!==b && a.r.right<=b.r.left+12))).length;
             }
             let decorated=0, bars=0, numbers=0;
             for (const child of descendants) {
@@ -6766,14 +6816,20 @@ ${body}
             const arrows = [...el.querySelectorAll('*')].filter(n =>
                 n.children.length === 0 && /^[\s↓⬇⇩⇣]+$/.test(n.textContent || '') &&
                 /[↓⬇⇩⇣]/.test(n.textContent || '')).length;
-            const kind=(checklistCandidate && (headingChecklist || checkboxCount>=6) &&
+            // Keep filled comparison bars (e.g. three pacing strategies)
+            // distinct from multi-card architecture even if icons exist.
+            const kind=(pacingPairs>=3 && quarters.size<3 && checkboxCount===0) ? 'pacing' :
+                (checklistCandidate && (headingChecklist || checkboxCount>=6) &&
                 bars<6 && quarters.size<3) ? 'checklist' :
                 (arrows>=2 && decorated>=3 && bars<6 && quarters.size<3) ? 'flow' :
-                (svgs>=2 && decorated>=3 && bars<6 && numbers<3) ? 'architecture' :
+                (bars>=4 && numbers<3 && quarters.size<3 && arrows<2) ? 'bars' :
+                (svgs>=2 && decorated>=3 && bars<4 && numbers<3) ? 'architecture' :
                 (bars>=6 && svgs<2 && numbers<3 ? 'bars' :
                 (quarters.size>=3 && decorated>=3 && bars<6 && svgs<2 ? 'roadmap' :
                 (numbers>=3 && bars<6 && svgs<2 && descendants.length>=12 ? 'numbered' : null)));
             if (!kind) continue;
+            // Preserve diagnostics for a genuine graphic containing a remote
+            // image; the individual failed snapshot must not block other parts.
             // Fingerprint the *exportable* diagram content, not its action
             // buttons. Office cleanup removes those controls; including their
             // labels in this fingerprint made an otherwise valid PNG impossible
@@ -6791,8 +6847,9 @@ ${body}
         // heading card, connectors, middle cards and footer within one PNG.
         // Charts/numbered cards: prefer a complete chart/card-group over its
         // nested visual fragments, but never absorb a different graphic type.
-        for (const kind of ['checklist','flow','architecture','bars','numbered','roadmap']) {
+        for (const kind of ['pacing','checklist','flow','architecture','bars','numbered','roadmap']) {
             const group=candidates.filter(c=>c.kind===kind).sort((a,b)=>
+                kind==='pacing' ? a.area-b.area :
                 kind==='checklist' ? ((b.checklistTitle?1:0)-(a.checklistTitle?1:0) || a.area-b.area) :
                 (kind==='roadmap' || kind==='flow') ? a.area-b.area : b.area-a.area);
             for (const c of group) {
@@ -6800,7 +6857,7 @@ ${body}
                 // Roadmap: choose the tightest single wrapper holding Q1–Q4;
                 // avoid including the surrounding article heading or prose.
                 // Other graphics retain their existing broad-container rule.
-                if (!['roadmap','checklist'].includes(kind) && group.some(x=>x!==c && x.node.contains(c.node))) continue;
+                if (!['roadmap','checklist','pacing'].includes(kind) && group.some(x=>x!==c && x.node.contains(c.node))) continue;
                 selected.push(c);
             }
         }
@@ -7162,7 +7219,7 @@ ${body}
             // ChatGPT content width. Increase the physical export dimensions
             // while preserving aspect ratio and respecting the page width.
             const factor=snap.kind==='architecture'?1.38:
-                snap.kind==='roadmap'?1.28:1.14;
+                snap.kind==='roadmap'?1.28:snap.kind==='pacing'?1.25:1.14;
             const displayWidth=Math.round(Math.min(1100,snap.width*factor));
             img.width=displayWidth;img.height=Math.round(snap.height*displayWidth/snap.width);
             // Explicit pixel dimensions survive Office HTML sanitization more
@@ -7308,6 +7365,38 @@ ${body}
                 ? 'Consolas, "Microsoft JhengHei", monospace' : officeFont;
         });
         applyOfficeReadingSize(clone);
+        // Word / OneNote can edit real tables. Give them explicit column
+        // widths and visual separation; never turn them into miniature PNGs.
+        clone.querySelectorAll('table').forEach(table => {
+            if (table.closest('[data-ai-prompt-bridge-codeblock="1"]')) return;
+            if (table.querySelectorAll('tr').length < 2) return;
+            table.style.cssText += ';border-collapse:collapse;table-layout:auto;width:100%;max-width:920px;margin:9pt 0 13pt;';
+            const headers = [...table.querySelectorAll('tr:first-child th')];
+            if (headers.length === 3 && /階段/.test(headers[0].textContent||'') && /課表/.test(headers[1].textContent||'')) {
+                const widths=['15%','60%','25%'];
+                table.querySelectorAll('tr').forEach(tr => {
+                    [...tr.querySelectorAll(':scope > th,:scope > td')].forEach((cell,i)=>{
+                        if (i < 3) cell.style.width=widths[i];
+                    });
+                });
+            }
+            table.querySelectorAll('th,td').forEach(cell => {
+                cell.style.border='1px solid #d1d5db';
+                cell.style.padding='7pt 9pt';
+                cell.style.verticalAlign='top';
+                cell.style.whiteSpace='normal';
+                cell.style.wordBreak='break-word';
+                cell.style.setProperty('font-size','14pt','important');
+            });
+            table.querySelectorAll('th').forEach(th=>{th.style.fontWeight='700';th.style.backgroundColor='#f1f5f9';});
+        });
+        // Only remove literal entity debris in text nodes, without decoding
+        // markup (which would corrupt tags/attributes or break an image URL).
+        const cleaner=document.createTreeWalker(clone,NodeFilter.SHOW_TEXT);
+        while (cleaner.nextNode()) {
+            const n=cleaner.currentNode;
+            n.textContent=(n.textContent||'').replace(/(?:&#x20;|&#32;|&nbsp;)/gi,' ').replace(/[\u200b\u2060]/g,'');
+        }
         if (diagramSnapshots.length) {
             const usable=[];
             for (const snap of diagramSnapshots) {

@@ -1,8 +1,34 @@
-# AI Prompt Bridge v1.95.9
+# AI Prompt Bridge v1.96.1
 
-AI Prompt Bridge 是跨 ChatGPT、Gemini、Claude、DeepSeek 等服務使用的 Tampermonkey 腳本，可擷取回答、整理對話並將內容複製到 OneNote／Word。**本檔是 v1.95.9 的完整 README**，包含最新說明及前版歷史紀錄，不需要額外的 `README_HISTORY.md` 才能讀取過往內容。
+AI Prompt Bridge 是跨 ChatGPT、Gemini、Claude、DeepSeek 等服務使用的 Tampermonkey 腳本，可擷取回答、整理對話並將內容複製到 OneNote／Word。**本檔是 v1.96.1 的完整 README**，包含最新說明及前版歷史紀錄，不需要額外的 `README_HISTORY.md` 才能讀取過往內容。
 
-> **版本與驗收狀態**：程式標頭 `@version` 與 `AI_PROMPT_BRIDGE_VERSION` 均為 `1.95.9`。Checklist 的 Chromium／Playwright 人工 DOM 專項測試已通過；部分既有測試尚未完成本版重跑。Opera → OneNote 實機貼上仍未驗收。不要把瀏覽器測試等同於所有真實對話排版均已完美還原。
+> **版本與驗收狀態**：程式標頭 `@version` 與 `AI_PROMPT_BRIDGE_VERSION` 均為 `1.96.1`。Checklist 的 Chromium／Playwright 人工 DOM 專項測試已通過；部分既有測試尚未完成本版重跑。Opera → OneNote 實機貼上仍未驗收。不要把瀏覽器測試等同於所有真實對話排版均已完美還原。
+
+## v1.96.1：雙色配速卡片原位匯出（2026-12-14）
+
+本版接續 v1.96.0，修正 ChatGPT「三種配速策略 | Pacing Strategy」的 Positive、Even、Negative Split 雙色配速卡片貼到 OneNote 後被拆成縱向文字的問題。
+
+- 新增 `pacing` 圖形辨識，將同一區塊的三組藍色／綠色水平配速卡片轉成單張原位 PNG，保留前後 50m 的數字、顏色、說明與布局。
+- 僅針對被辨識的配速圖形進行圖片化，配速圖前後文字保留可編輯的富文本。
+- 一般 HTML 表格仍保留 `<table>` 欄列，不轉成圖片。
+- 保留原有 Alt+W 最新回答、Alt+N 完整 Session 的選取方式與其他既有圖形處理流程。
+- 本套件隨附 `test-pacing.py` 與 `pacing-preview.png`，供重現 Chromium 人工 DOM 測試。
+
+**驗證界限**：Chrome/Chromium 人工 DOM 測試與實際 Opera → OneNote 貼上是不同驗收階段；本版尚未取得實際 OneNote 貼上驗收結果。
+
+## v1.96.0：表格與圖形分類修正（2026-12-14）
+
+本版以 v1.95.9 完整腳本為基準，只修改 Alt+W 圖形候選分類、表格可讀性、純文字表格欄列及少量輸出雜訊清理。
+
+- 保留含多列 `<table>` 的真實表格為可編輯 HTML，不將整個表格或含表格的祖先節點轉成圖片。
+- 表格的 HTML 欄位有明顯邊框與合理內距；`階段 / 課表 / 器材` 三欄使用 15% / 60% / 25% 欄寬。純文字備援採 Tab 分欄。
+- 藍綠雙色長條優先分類為長條圖，避免被誤判為多卡片架構圖。
+- 帶有範圍滑桿／數字輸入的計算器不再被誤判為一般架構圖；含遠端圖片的外層不當作可完全重繪的圖形。其原生互動外觀尚未保證能完整轉存。
+- 僅針對匯出複本的文字節點清理字面 `&#x20;`、`&nbsp;` 等雜訊，避免破壞 HTML 本身。
+- 不修改快捷鍵註冊、最新回答邊界、完整 Session 收集、Checklist 與既有圖形繪製函式。
+
+**驗證狀態**：請以同版 TEST_REPORT.md 為準。人工 Chromium DOM 測試不代表已完成 Opera → OneNote 實機驗收。
+
 
 ## 目前主要快捷鍵
 
@@ -16,7 +42,7 @@ AI Prompt Bridge 是跨 ChatGPT、Gemini、Claude、DeepSeek 等服務使用的 
 | `Alt+C` / `Alt+V` | 暫存選取文字或回答／建立其他 AI 的修正提示詞 | 沿用既有實作 |
 | `Alt+B` / `Alt+R` | 面板顯示與位置控制 | 依安裝版本的選單為準 |
 
-歷史 README 曾描述不同版本的快捷鍵和字體設定，**若有衝突，請優先採用上表與實際 v1.95.9 程式**。網頁 DOM 變更可能使擷取失敗，此時應查看 Console 診斷，不應假定匯出成功。
+歷史 README 曾描述不同版本的快捷鍵和字體設定，**若有衝突，請優先採用上表與實際 v1.96.1 程式**。網頁 DOM 變更可能使擷取失敗，此時應查看 Console 診斷，不應假定匯出成功。
 
 ## v1.95.9 修正重點
 
@@ -37,7 +63,7 @@ AI Prompt Bridge 是跨 ChatGPT、Gemini、Claude、DeepSeek 等服務使用的 
 
 1. 在 Tampermonkey 備份目前腳本，確認**只啟用一份** AI Prompt Bridge。
 2. 使用同版的 `ai-prompt-bridge.user.js` 完整覆蓋腳本內容；`ai-prompt-bridge.user.txt` 是相同內容的文字備份。
-3. 檢查 `@version` 為 `1.95.9`，儲存並重新整理 ChatGPT／其他支援網站。
+3. 檢查 `@version` 為 `1.96.1`，儲存並重新整理 ChatGPT／其他支援網站。
 4. 對含有 24 項 Checklist、架構圖、垂直游泳流程圖、雙色長條圖、Roadmap 與普通段落的回答測試 `Alt+W`，貼到 OneNote 後逐項核對。
 5. 使用多回合對話測試 `Alt+N`，確認 User 與 AI 回合的數量及順序；不要用 Alt+W 代替完整 Session 備份。
 
