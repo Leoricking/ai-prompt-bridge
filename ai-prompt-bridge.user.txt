@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AI Prompt Bridge
 // @namespace    https://ai-prompt-bridge.local/ai-prompt-bridge
-// @version      1.96.1
+// @version      1.96.5
 // @description  Cross-AI prompt bridge for ChatGPT, Gemini, Claude, DeepSeek, Qwen, Perplexity and Cursor workflows. Dual Alt+W modes: editable OneNote readable export and Alt+Shift+W ChatGPT visual snapshot.
 // @author       Rossi
 // @match        https://chatgpt.com/*
@@ -30,7 +30,7 @@
 (function () {
     "use strict";
 
-    const AI_PROMPT_BRIDGE_VERSION = "1.96.1";
+    const AI_PROMPT_BRIDGE_VERSION = "1.96.5";
     console.log("[AI Prompt Bridge] injected", AI_PROMPT_BRIDGE_VERSION, location.href);
 
     function showStartupProbe() {
@@ -628,7 +628,7 @@
     // v1.95: Determine turn boundaries before examining renderer-specific markup.
     // A DIL/Markdown root may contain several turns; it is never a trusted
     // answer boundary on its own. Do not use viewport-sized / longest fallbacks.
-    function collectChatGPTBoundedTurns(latestOnly = false, main = latestOnly ? latestChatGPTThread() : document.querySelector('main,[role="main"]'), forPicker = false) {
+    function collectChatGPTBoundedTurns(latestOnly = false, main = latestOnly ? latestChatGPTThread() : document.querySelector('main,[role="main"]'), forPicker = false, graphics = null) {
         if (!main) return [];
         const users = getChatGPTUserBubbles(main, [], latestOnly || forPicker).sort((a,b) =>
             (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
@@ -647,6 +647,10 @@
         const content = (range, anchor) => {
             const clipped = document.createElement('div');
             clipped.appendChild(range.cloneContents());
+            if (graphics) {
+                try { bindAltWGraphics(range,main,clipped,graphics); }
+                catch (error) { console.warn('[AI Prompt Bridge] flow binding',error); }
+            }
             // A valid user boundary should leave only this turn's reply.
             // Never silently throw out embedded user turns and call it success.
             const forbiddenUser = '[data-message-author-role="user"],[data-turn="user"],'+
@@ -731,11 +735,13 @@
     }
 
     function getBoundedLatestChatGPTAnswer(latestOnly) {
-        const blocks = collectChatGPTBoundedTurns(latestOnly);
+        const graphics=latestOnly ? [] : null;
+        const blocks = collectChatGPTBoundedTurns(latestOnly,undefined,false,graphics);
         const latest = blocks[blocks.length-1];
         // A newly submitted unanswered user prompt must not copy an older reply.
         if (!latest || latest.role !== 'assistant') return null;
-        return {element:latest.node.cloneNode(true), source:'unified-answer',
+        const memory=graphics ? attachFlowMemory(latest,graphics) : null;
+        return {element:latest.node.cloneNode(true), memory, graphics, anchor:latest.anchor, source:'unified-answer',
             sourceRoot:latest.node, sourceText:latest.text, textLength:latest.text.length,
             boundedTurn:true};
     }
@@ -5193,7 +5199,7 @@
         return transcript;
     }
 
-    function richElementToPlainText(root) {
+    function richElementToPlainText(root, office = false) {
         const lines = [];
         const walk = (node) => {
             if (!node) return;
@@ -5205,6 +5211,11 @@
             if (node.nodeType !== Node.ELEMENT_NODE) return;
 
             const tag = node.tagName ? node.tagName.toLowerCase() : "";
+            if (office && tag === 'pre') {
+                lines.push('\n\n'+node.textContent+'\n\n');
+                return;
+            }
+            if (office && tag === 'br') { lines.push('\n'); return; }
             if (tag === "img") {
                 const alt = node.getAttribute("alt") || "image";
                 const src = node.getAttribute("src") || "";
@@ -5233,11 +5244,24 @@
 
             node.childNodes.forEach(walk);
             if (["p", "div", "section", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr"].includes(tag)) {
-                lines.push("\\n");
+                lines.push(office ? (tag==='p'?'\n\n':'\n') : "\\n");
             }
         };
 
         walk(root);
+        if (office) {
+            let output='';
+            for (const piece of lines) {
+                if (!piece) continue;
+                if (output.endsWith('\n') && piece.startsWith('\n')) {
+                    output=output.trimEnd()+'\n\n'+piece.replace(/^\n+/,'');
+                } else {
+                    if (output && !output.endsWith('\n') && !piece.startsWith('\n')) output+=' ';
+                    output+=piece;
+                }
+            }
+            return output.trim();
+        }
         return normalizeText(lines.join(" "));
     }
 
@@ -6502,33 +6526,58 @@ ${body}
     // sentences into grid-lined rows. Convert only verified tree/CLI layouts.
     // Use line DIVs with NBSP indentation, not a TABLE; Office may draw gridlines
     // even when border=0. Leave unrelated PRE blocks completely untouched.
+    // Only the editable single-answer export takes this path. Flatten token
+    // spans before noise filtering can delete whitespace-only text nodes.
+    function prepareAltWCode(root) {
+        const rows = '.cm-line,.view-line,.line,[data-line],[data-line-number]';
+        function read(node) {
+            if (node.nodeType === 3) return node.data;
+            if (node.nodeType !== 1 || node.matches('button,svg,style,script,.cm-gutters,.line-numbers-rows')) return '';
+            if (node.matches('br')) return '\n';
+            let result='', afterRow=false;
+            for (const child of node.childNodes) {
+                const row=child.matches?.('div,p,li,tr,'+rows);
+                let value=read(child);
+                if (afterRow && child.nodeType===3 && /^\s*\n\s*$/.test(value)) continue;
+                if (row && value==='\n' && child.querySelector('br:only-child')) value='';
+                if (afterRow || (row && result && !result.endsWith('\n'))) result+='\n';
+                result+=value;
+                afterRow=!!row;
+            }
+            return result;
+        }
+        for (const block of root.querySelectorAll('pre,[data-code-block-source="true"],.cm-content,code,div[class*="language-"]')) {
+            if (!root.contains(block) || block.querySelector('table,ul,ol,h1,h2,h3,h4,h5,h6')) continue;
+            if (block.matches('code') && !block.matches('[class*="language-"]') &&
+                !block.querySelector(rows+',br,div') && !block.textContent.includes('\n')) continue;
+            const inner=block.querySelector('.cm-content,.view-lines') || block;
+            const raw=read(inner).replace(/\r\n?/g,'\n');
+            if (!raw.trim()) continue;
+            const pre=document.createElement('pre');
+            pre.textContent=raw;
+            block.replaceWith(pre);
+        }
+    }
+
     function preserveAltWCodeBlocksForOneNote(root) {
         if (!root?.querySelectorAll) return 0;
         let converted = 0;
         for (const pre of Array.from(root.querySelectorAll('pre'))) {
             if (!root.contains(pre) || pre.closest('table,li') ||
                 pre.querySelector('table,p,li,ul,ol,h1,h2,h3,h4,h5,h6')) continue;
-            const raw = String(pre.textContent || '').replace(/\r\n?/g, '\n').replace(/^\n|\n$/g, '');
-            const lines = raw.split('\n');
-            if (lines.length < 2 || lines.length > 150 || raw.length > 12000) continue;
-            const treeLines = lines.filter(line => /^\s*[│| ]*[├└][─━]{1,}/u.test(line)).length;
-            const columns = lines.filter(line => /\S[ \t]{3,}\S/.test(line)).length;
-            const cliLines = lines.filter(line => /^(?:\s*[$#>]\s|\s*(?:[A-Z_]+)=|\s*(?:[0-9a-f]{4}:){2,})/i.test(line)).length;
-            const looksLikeTree = treeLines >= 2;
-            const looksLikeAlignedCli = lines.length >= 3 && columns >= 3 &&
-                columns >= Math.ceil(lines.filter(x=>x.trim()).length * 0.5);
-            const looksLikeCli = cliLines >= 3 && cliLines >= Math.ceil(lines.length * 0.5);
-            if (!looksLikeTree && !looksLikeAlignedCli && !looksLikeCli) continue;
-
+            const lines = pre.textContent.replace(/\r\n?/g,'\n').split('\n');
+            if (lines.length < 2) continue;
             const block = document.createElement('div');
             block.setAttribute('data-ai-prompt-bridge-fixed-lines', '1');
+            block.setAttribute('data-ai-prompt-bridge-code-lines','1');
             block.style.cssText = 'display:block;background:#eeeeee;padding:7pt 9pt;'+
                 'margin:8pt 0 12pt;font:11pt/1.4 Consolas,"Cascadia Mono",'+
                 '"Courier New",monospace;color:#171717;border:0;';
             for (const line of lines) {
-                const row = document.createElement('div');
+                const row = document.createElement('span');
+                if (block.childNodes.length) block.appendChild(document.createElement('br'));
                 row.setAttribute('data-ai-prompt-bridge-fixed-line','1');
-                row.style.cssText='display:block;white-space:pre;'+
+                row.style.cssText='white-space:pre-wrap;'+
                     'font:11pt/1.4 Consolas,"Cascadia Mono","Courier New",monospace;';
                 // Expand tabs to tab stops. NBSP preserves ASCII-tree whitespace.
                 let value = '', col = 0;
@@ -6537,7 +6586,7 @@ ${body}
                         const n = 4 - col % 4; value += ' '.repeat(n); col += n;
                     } else { value += char; col++; }
                 }
-                row.textContent = (value || ' ').replace(/ /g, '\u00a0');
+                row.textContent = value.replace(/ /g, '\u00a0');
                 block.appendChild(row);
             }
             pre.replaceWith(block);
@@ -6818,10 +6867,16 @@ ${body}
                 /[↓⬇⇩⇣]/.test(n.textContent || '')).length;
             // Keep filled comparison bars (e.g. three pacing strategies)
             // distinct from multi-card architecture even if icons exist.
+            const linkedCards=decorated>=4 && !el.querySelector('pre,h1,h2,h3,h4,h5,h6,table') &&
+                el.querySelectorAll('svg path,svg line,svg polyline').length>=3 &&
+                [...el.querySelectorAll('svg')].some(svg=>{
+                    const r=svg.getBoundingClientRect();
+                    return r.height>=60 && r.width>=100 && !svg.querySelector('text,foreignObject');
+                });
             const kind=(pacingPairs>=3 && quarters.size<3 && checkboxCount===0) ? 'pacing' :
                 (checklistCandidate && (headingChecklist || checkboxCount>=6) &&
                 bars<6 && quarters.size<3) ? 'checklist' :
-                (arrows>=2 && decorated>=3 && bars<6 && quarters.size<3) ? 'flow' :
+                ((arrows>=2 || linkedCards) && decorated>=3 && bars<6 && quarters.size<3) ? 'flow' :
                 (bars>=4 && numbers<3 && quarters.size<3 && arrows<2) ? 'bars' :
                 (svgs>=2 && decorated>=3 && bars<4 && numbers<3) ? 'architecture' :
                 (bars>=6 && svgs<2 && numbers<3 ? 'bars' :
@@ -7162,19 +7217,155 @@ ${body}
         return {blob,dataUrl:canvas.toDataURL('image/png'),width,height};
     }
 
+    // Bind each graphic to the corresponding node in the bounded Range clone.
+    // Live geometry and computed styles are unavailable on the detached copy.
+    function bindAltWGraphics(range, main, clipped, graphics) {
+        // Include shadow hosts: cloneContents copies the host but not the shadow DOM.
+        const scope=range.commonAncestorContainer;
+        const originals=[...scope.querySelectorAll('*')].filter(n=>range.intersectsNode(n));
+        const copies=[...clipped.querySelectorAll('*')];
+        const media='svg,canvas,iframe,img';
+        const controls='button,[role="button"],[aria-label*="Copy"],[aria-label*="複製"],[data-testid*="copy"]';
+        const describe=n=>['id','class','title','aria-label','data-testid','aria-roledescription','alt']
+            .map(k=>n.getAttribute(k)||'').join(' ');
+        function sourceFor(host) {
+            let node=host;
+            for (let depth=0;depth<5;depth++) {
+                const ctx=node.shadowRoot || (node.matches('iframe') && node.contentDocument);
+                if (!ctx) break;
+                const inner=[...ctx.querySelectorAll(media)].filter(n=>!n.parentElement?.closest('svg'))
+                    .sort((a,b)=>b.clientWidth*b.clientHeight-a.clientWidth*a.clientHeight)[0];
+                if (!inner) break;
+                node=inner;
+            }
+            return node;
+        }
+        const aligned=originals.length===copies.length;
+        graphics.owner=originals.find(n=>n.matches('[data-message-author-role="assistant"],[class*="DilResponseRoot"],.markdown,.prose')) || main;
+        graphics.pending=new Map();
+        graphics.parents=new Map();
+        if (aligned && flowMemory) for (const old of flowMemory.entries.values()) {
+            for (const n of [old.parent,old.before,old.after]) {
+                if (!n) continue;
+                const index=originals.indexOf(n);
+                if (index>=0) graphics.parents.set(n,copies[index]);
+            }
+        }
+        const byTag=new Map();
+        for (let i=0;i<originals.length;i++) {
+            const host=originals[i];
+            if (!(host.matches(media) || host.shadowRoot)) continue;
+            let copy=copies[i];
+            if (!aligned) {
+                const tag=host.localName;
+                if (!byTag.has(tag)) byTag.set(tag,[...clipped.querySelectorAll(tag)]);
+                copy=byTag.get(tag).shift();
+            }
+            if (!copy || copy.localName!==host.localName || !clipped.contains(copy) ||
+                host.closest('nav,aside,form,pre,code,table,[data-testid*="composer"]') ||
+                host.parentElement?.closest('svg')) continue;
+            const node=sourceFor(host);
+            if (!node.matches(media)) continue;
+            const rect=node.getBoundingClientRect();
+            const hint=[host,host.parentElement,host.parentElement?.parentElement,node]
+                .filter(Boolean).map(describe).join(' ');
+            const marked=/mermaid|flowchart|diagram|流程圖|架構圖/i.test(hint);
+            if (rect.width<100 || rect.height<75) {
+                // A hidden diagram is not an ordinary toolbar glyph.
+                const sized=Number(node.getAttribute('width'))>=160 && Number(node.getAttribute('height'))>=125;
+                if ((rect.width===0 || rect.height===0) && (marked || sized ||
+                    node.querySelectorAll('text,foreignObject').length>=2)) {
+                    const pending=document.createElement('span');
+                    pending.setAttribute('data-apb-pending','1');
+                    graphics.pending.set(host,pending);
+                    copy.replaceWith(pending);
+                }
+                continue;
+            }
+            const large=rect.width>=160 && rect.height>=125;
+            const labels=[...node.querySelectorAll('text,foreignObject')].map(n=>n.textContent.trim()).filter(Boolean);
+            if (node.matches('svg') && !marked && !(labels.length>=2 && node.querySelector('path,line,polyline,rect')) &&
+                !(large && node.querySelectorAll('path,rect,polygon').length>=5)) continue;
+            if (node.matches('canvas,iframe') && !marked && !large) continue;
+            if (node.matches('img') && !marked && !(large && /^(blob:|data:image\/svg)/.test(node.currentSrc||node.src))) continue;
+            // Keep a zoom control's contents in the detached answer only.
+            for (let el=copy.parentElement;el && el!==clipped;el=el.parentElement) {
+                if (!el.matches(controls)) continue;
+                const shell=document.createElement('div');
+                shell.append(...el.childNodes);
+                el.replaceWith(shell);
+                el=shell;
+            }
+            const label=labels.join(' · ') || node.getAttribute('aria-label') ||
+                node.getAttribute('alt') || node.getAttribute('title') || '流程圖';
+            const id=graphics.push({node,rect,label,host})-1;
+            const slot=document.createElement('div');
+            slot.dataset.apbFlow=String(id);
+            slot.textContent=label;
+            copy.replaceWith(slot);
+        }
+    }
+
+    async function altWFlowImage({node,rect}) {
+        const width=Math.ceil(rect.width), height=Math.ceil(rect.height);
+        if (width*height>5000000) throw new Error('流程圖尺寸超過上限');
+        let image=node;
+        if (node.matches('img') && !node.complete) await node.decode();
+        if (node.matches('iframe')) throw new Error('無法直接讀取內嵌頁面的流程圖');
+        if (node.matches('svg')) {
+            if (node.querySelector('image,img,iframe,canvas,video')) throw new Error('流程圖含外部媒體');
+            const replica=node.cloneNode(true);
+            const nodes=[node,...node.querySelectorAll('*')];
+            [replica,...replica.querySelectorAll('*')].forEach((el,i)=>{
+                const css=nodes[i].ownerDocument.defaultView.getComputedStyle(nodes[i]);
+                for (const prop of ['fill','stroke','stroke-width','stroke-dasharray','stroke-linecap','opacity','color','background-color','font-family','font-size','font-weight','text-anchor','dominant-baseline','line-height','text-align','white-space','display','margin','padding','marker-end','marker-start']) {
+                    const v=css.getPropertyValue(prop);
+                    el.style.setProperty(prop,v.replace(/url\("[^"]*#([^"]+)"\)/g,'url("#$1")'));
+                }
+            });
+            replica.querySelectorAll('script,style').forEach(n=>n.remove());
+            replica.style.cssText+=';max-width:none;width:'+width+'px;height:'+height+'px';
+            replica.setAttribute('width',width);
+            replica.setAttribute('height',height);
+            image=new Image();
+            image.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(new XMLSerializer().serializeToString(replica));
+            await image.decode();
+        }
+        const canvas=document.createElement('canvas');
+        canvas.width=width*2; canvas.height=height*2;
+        const ctx=canvas.getContext('2d');
+        ctx.fillStyle='white';ctx.fillRect(0,0,canvas.width,canvas.height);
+        ctx.drawImage(image,0,0,canvas.width,canvas.height);
+        const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
+        if (!blob) throw new Error('無法轉換流程圖');
+        return {width,height,blob,dataUrl:canvas.toDataURL()};
+    }
+
     async function getAltWDiagramSnapshots(target) {
-        const diagrams=findLatestAnswerVisualDiagrams(target);
+        const diagrams=findLatestAnswerVisualDiagrams(target).filter(d=>
+            !target.graphics?.some(g=>d.node.contains(g.host)));
         const snapshots=[];
         const failures=[];
         for (let i=0;i<diagrams.length;i++) {
             try {
-                const image=await renderedDiagramPng(diagrams[i]);
+                const image=await renderAltWWithRetry(()=>renderedDiagramPng(diagrams[i]),target.check);
                 snapshots.push({...image,kind:diagrams[i].kind,
                     sourceNode:diagrams[i].node,sourceText:diagrams[i].text,index:i});
             } catch(error) {
                 console.warn('[AI Prompt Bridge] v1.95.8 visual block unavailable',
                     {kind:diagrams[i].kind,index:i,error});
                 failures.push({kind:diagrams[i].kind,index:i,reason:String(error?.message||error),preview:diagrams[i].text.slice(0,60)});
+            }
+        }
+        for (const slot of target.element.querySelectorAll('[data-apb-flow]')) {
+            const graphic=target.graphics?.[Number(slot.dataset.apbFlow)];
+            if (!graphic) continue;
+            try {
+                const image=graphic.saved || await renderAltWWithRetry(()=>altWFlowImage(graphic),target.check);
+                rememberFlow(target.memory,graphic,image);
+                snapshots.push({...image,kind:'flow',sourceNode:slot,alt:graphic.label,sourceText:graphic.label.replace(/\s+/g,''),index:diagrams.length+snapshots.length});
+            } catch(error) {
+                failures.push({kind:'flow',reason:String(error),preview:graphic.label.slice(0,60)});
             }
         }
         return {snapshots,failures};
@@ -7214,7 +7405,7 @@ ${body}
             visual.style.cssText='margin:12pt auto 16pt auto;padding:0;max-width:100%;line-height:normal;text-align:center;';
             const img=document.createElement('img');
             img.src=snap.dataUrl;
-            img.alt='ChatGPT '+snap.kind+' 圖形快照';
+            img.alt=snap.alt || 'ChatGPT '+snap.kind+' 圖形快照';
             // Office often displays data-URI images smaller than the original
             // ChatGPT content width. Increase the physical export dimensions
             // while preserving aspect ratio and respecting the page width.
@@ -7230,9 +7421,266 @@ ${body}
         }
     }
 
-    async function copyRichTextForOffice() {
-        const target = await getAltWRichCopyTargetStable("Alt+W");
+    // One answer only. Keep PNGs in this tab and never persist conversation data.
+    let flowMemory=null;
+    function flowVersion(g) {
+        const n=g.node;
+        return n.matches('svg') ? n.outerHTML : n.matches('img') ? n.currentSrc||n.src : '';
+    }
 
+    function attachFlowMemory(latest,graphics) {
+        const prose=latest.node.cloneNode(true);
+        prose.querySelectorAll('[data-apb-flow],[data-apb-pending],svg,canvas,iframe').forEach(n=>n.remove());
+        const key=prose.textContent.replace(/\s+/g,' ').trim();
+        if (!flowMemory || flowMemory.anchor!==latest.anchor || flowMemory.url!==location.href ||
+            flowMemory.key!==key || flowMemory.owner!==graphics.owner) {
+            flowMemory={anchor:latest.anchor,url:location.href,key,owner:graphics.owner,
+                entries:new Map(),peak:0,changed:performance.now(),shape:null,visited:false};
+        }
+        const mem=flowMemory;
+        for (const g of graphics) {
+            g.version=flowVersion(g);
+            const old=mem.entries.get(g.host);
+            if (old && old.version===g.version && g.version && old.rect.width===g.rect.width &&
+                old.rect.height===g.rect.height) g.saved=old.saved;
+            else if (old && old.version!==g.version) mem.entries.delete(g.host);
+        }
+        for (const old of mem.entries.values()) {
+            if (graphics.some(g=>g.host===old.host)) continue;
+            // Require the very same host or an empty surviving wrapper.
+            const pending=graphics.pending?.get(old.host);
+            const parent=graphics.parents?.get(old.parent);
+            if (pending && old.version && flowVersion(old)!==old.version) continue;
+            const before=graphics.parents?.get(old.before);
+            const after=graphics.parents?.get(old.after);
+            const bounded=before && after && before.parentElement===parent &&
+                after.parentElement===parent && before.nextElementSibling===after;
+            if (!pending && (!parent || old.host.isConnected ||
+                !(bounded || (old.alone && !parent.childElementCount && !parent.textContent.trim())))) continue;
+            const place=pending || parent;
+            if (!latest.node.contains(place)) continue;
+            const slot=document.createElement('div');
+            slot.dataset.apbFlow=String(graphics.push({...old,restored:true})-1);
+            slot.textContent=old.label;
+            if (pending) pending.replaceWith(slot);
+            else if (bounded) after.before(slot);
+            else parent.appendChild(slot);
+        }
+        const shape=JSON.stringify(graphics.map(g=>[g.label,g.rect.width,g.rect.height,g.version]));
+        if (mem.shape!==shape) {mem.shape=shape;mem.changed=performance.now();}
+        mem.peak=Math.max(mem.peak,graphics.length);
+        return mem;
+    }
+
+    function rememberFlow(mem,g,image) {
+        if (!mem || mem!==flowMemory || image.blob.size>4000000 || g.restored) return;
+        const parent=g.host.parentElement;
+        if (!parent || !g.host.isConnected || flowVersion(g)!==g.version) return;
+        const items=mem.entries;
+        // A virtualized renderer can remount a new SVG inside the same slot.
+        for (const [host,old] of items) {
+            if (!host.isConnected && old.parent===parent && old.alone) items.delete(host);
+        }
+        items.delete(g.host);
+        items.set(g.host,{...g,parent,alone:parent.childElementCount===1,saved:image,
+            before:g.host.previousElementSibling,after:g.host.nextElementSibling});
+        let bytes=0;
+        for (const e of items.values()) bytes+=e.saved.blob.size;
+        while (items.size>12 || bytes>12000000) {
+            const first=items.keys().next().value;
+            bytes-=items.get(first).saved.blob.size;
+            items.delete(first);
+        }
+    }
+
+    async function warmFlows(target) {
+        if (!target?.memory) return;
+        for (const g of target.graphics.slice(0,12)) {
+            if (g.saved || target.memory!==flowMemory || !g.host.isConnected) continue;
+            try {
+                const image=await altWFlowImage(g);
+                rememberFlow(target.memory,g,image);
+            } catch (_) { /* Foreground capture retries and reports failures. */ }
+        }
+    }
+
+    function observeLatestFlows() {
+        if (getSiteName()!=='ChatGPT') return;
+        let timer=0, running=false, dirty=false;
+        function queue() {
+            if (timer) return;
+            timer=setTimeout(async()=>{
+                timer=0;
+                if (altWInProgress || document.hidden) return;
+                if (running) {dirty=true;return;}
+                if (!isLatestChatGPTAnswerReady()) {flowMemory=null;return;}
+                running=true;
+                try {
+                    const main=latestChatGPTThread();
+                    if (main && (flowMemory || main.querySelector('svg,canvas,iframe,img')))
+                        await warmFlows(getBoundedLatestChatGPTAnswer(true));
+                } catch(e) { console.debug('[AI Prompt Bridge] background flow scan',e); }
+                finally {running=false;if (dirty) {dirty=false;queue();}}
+            },180);
+        }
+        const observer=new MutationObserver(records=>{
+            if (records.some(r=>r.target.closest?.('main,[role="main"]') ||
+                [...r.addedNodes].some(n=>n.matches?.('main,[role="main"]')))) queue();
+        });
+        observer.observe(document.body,{childList:true,subtree:true,attributes:true,
+            attributeFilter:['width','height','viewBox','aria-busy','src','hidden']});
+        document.addEventListener('scroll',queue,{passive:true,capture:true});
+        document.addEventListener('visibilitychange',queue);
+        window.addEventListener('resize',queue,{passive:true});
+        window.addEventListener('pagehide',()=>{flowMemory=null;});
+        queue();
+    }
+
+    // Visit only the latest response, including nested ChatGPT scroll containers.
+    async function visitAltWAnswer(initial) {
+        const mem=initial.memory, anchor=initial.anchor;
+        if (!mem || mem.visited || !anchor?.isConnected) return initial;
+        const main=latestChatGPTThread();
+        if (!main || !main.contains(anchor)) return initial;
+        let box=anchor.parentElement;
+        while (box && box!==document.body && !(box.scrollHeight>box.clientHeight+2 &&
+            /auto|scroll/.test(getComputedStyle(box).overflowY))) box=box.parentElement;
+        const root=!box || box===document.body;
+        if (root) box=document.scrollingElement;
+        const height=root ? innerHeight : box.clientHeight;
+        if (height<120) return initial;
+        const range=document.createRange();
+        range.selectNodeContents(main);
+        if (anchor.matches('[data-message-author-role="assistant"],[data-testid*="assistant-message"]'))
+            range.selectNode(anchor);
+        else range.setStartAfter(anchor);
+        const bounds=()=>range.getBoundingClientRect();
+        if (bounds().height<=height*0.95) return initial;
+        const original=box.scrollTop;
+        const move=top=>box.scrollTo({top,behavior:'instant'});
+        const offset=()=>box.scrollTop-(root?0:box.getBoundingClientRect().top);
+        let interrupted=false, finished=false;
+        const interrupt=()=>{interrupted=true;};
+        const events=['wheel','touchstart','pointerdown'];
+        events.forEach(e=>window.addEventListener(e,interrupt,true));
+        toast('Alt+W 正在巡覽最新回答，完成後會回到原位…','#0369a1',1800);
+        try {
+            let top=Math.max(0,offset()+bounds().top);
+            for (let i=0;i<32;i++) {
+                if (interrupted || location.href!==initial.url || !anchor.isConnected) return null;
+                move(top);
+                await altWDelay(155);
+                const t=freshAltWTurn(initial);
+                if (!t || interrupted) return null;
+                await warmFlows(t);
+                if (offset()+bounds().bottom<=box.scrollTop+height+2 ||
+                    box.scrollTop+height>=box.scrollHeight-2) {finished=true;break;}
+                top=box.scrollTop+height*0.76;
+            }
+        } finally {
+            events.forEach(e=>window.removeEventListener(e,interrupt,true));
+            if (!interrupted && location.href===initial.url && anchor.isConnected) move(original);
+        }
+        if (interrupted) return null;
+        await altWDelay(100);
+        const current=freshAltWTurn(initial);
+        if (current) {
+            current.url=initial.url;
+            current.memory.visited=finished && current.graphics.length>0;
+            current.incompleteVisit=!finished;
+        }
+        return current;
+    }
+
+    // Sample the same user turn repeatedly. A missing stop button only means
+    // generation has ended, not that the renderer has mounted all graphics.
+    const altWDelay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+    function altWProbe(target) {
+        const slots=[...target.element.querySelectorAll('[data-apb-flow]')];
+        const flows=slots.map(s=>target.graphics[Number(s.dataset.apbFlow)]).filter(Boolean);
+        const cards=findLatestAnswerVisualDiagrams(target).filter(d=>
+            !flows.some(g=>d.node.contains(g.host)));
+        const waiting=target.element.querySelectorAll(
+            '[aria-busy="true"],[data-apb-pending],.mermaid:empty,[data-testid*="diagram"]:empty'
+        ).length;
+        const shape=(n,r,t)=>[n.localName,Math.round(r.width),Math.round(r.height),t,n.childElementCount];
+        const signature=JSON.stringify([target.sourceText,waiting,
+            flows.map(g=>shape(g.node,g.rect,g.label)),
+            cards.map(d=>shape(d.node,d.node.getBoundingClientRect(),d.text))]);
+        return {signature,waiting,count:slots.length+cards.length};
+    }
+
+    function freshAltWTurn(initial) {
+        if (location.href!==initial.url || !isLatestChatGPTAnswerReady()) return null;
+        const current=getBoundedLatestChatGPTAnswer(true);
+        return current && current.anchor===initial.anchor ? current : null;
+    }
+
+    async function settleAltW(initial) {
+        const first=altWProbe(initial);
+        const mem=initial.memory;
+        if (mem && first.count>0 && first.count===mem.peak && !first.waiting &&
+            initial.graphics.every(g=>g.saved) && performance.now()-mem.changed>=1200 && !initial.incompleteVisit) {
+            initial.check={...first,peak:first.count,timedOut:false};
+            return initial;
+        }
+        const start=performance.now();
+        let loading=first.waiting>0 || first.count===0;
+        let target=initial, previous='', changed=start, repeats=0, peak=0;
+        toast('Alt+W 正在確認圖形與排版…','#0369a1',1200);
+        for (;;) {
+            const probe=altWProbe(target);
+            const now=performance.now();
+            if (probe.count!==first.count || probe.waiting) loading=true;
+            peak=Math.max(peak,probe.count,mem?.peak||0);
+            if (previous!==probe.signature) {
+                previous=probe.signature;
+                changed=now;
+                repeats=0;
+            } else repeats++;
+            const settled=!probe.waiting && probe.count===peak && repeats>=3 &&
+                now-changed>=1200 && (!loading || now-start>=5000);
+            if (settled || now-start>=5000) {
+                target.check={...probe,peak,timedOut:!settled || !!initial.incompleteVisit};
+                target.url=initial.url;
+                console.info('[AI Prompt Bridge] Alt+W render check',{
+                    ms:Math.round(now-start),peak,count:probe.count,pending:probe.waiting,settled});
+                return target;
+            }
+            await altWDelay(Math.min(300,5000-(now-start)));
+            target=freshAltWTurn(initial);
+            if (!target) return null;
+        }
+    }
+
+    async function renderAltWWithRetry(render,enabled) {
+        for (let attempt=0;;attempt++) {
+            try { return await render(); }
+            catch (error) {
+                if (!enabled || attempt>=3 || error.name==='SecurityError') throw error;
+                await altWDelay(150*(attempt+1));
+            }
+        }
+    }
+
+    let altWInProgress=false;
+    async function copyRichTextForOffice() {
+        if (altWInProgress) return;
+        altWInProgress=true;
+        try { await runAltWCopy(); }
+        catch(error) {
+            console.error('[AI Prompt Bridge] Alt+W failed',error);
+            alert('Alt+W 複製失敗，請檢查 Console。');
+        } finally { altWInProgress=false; }
+    }
+
+    async function runAltWCopy() {
+        let target = await getAltWRichCopyTargetStable("Alt+W");
+        if (target?.boundedTurn && target.graphics) {
+            target.url=location.href;
+            target=await visitAltWAnswer(target);
+            if (target) target=await settleAltW(target);
+        }
         if (!target || !target.element) {
             alert("Alt+W 尚未找到可確認屬於最新回合的完整回答；未改動剪貼簿。請檢查 Console 的 [AI Prompt Bridge] 診斷訊息。");
             return;
@@ -7282,7 +7730,9 @@ ${body}
                 tagged.push([node,node.getAttribute('data-apb-visual-anchor')]);
                 node.setAttribute('data-apb-visual-anchor',String(snap.index));
             }
-            clone=cleanRichClone(target.element);
+            const prepared=target.element.cloneNode(true);
+            prepareAltWCode(prepared);
+            clone=cleanRichClone(prepared);
         } finally {
             for (const [node,previous] of tagged) {
                 if (previous===null) node.removeAttribute('data-apb-visual-anchor');
@@ -7291,7 +7741,7 @@ ${body}
         }
         absolutizeImageSources(clone);
         cleanOfficeExportElement(clone);
-        const textContent = richElementToPlainText(clone);
+        const textContent = richElementToPlainText(clone,true);
 
         if (!validateDilCopyCompleteness(target, textContent, clone.textContent || "")) {
             alert("Alt+W：清理後的回答遺漏開頭、結尾或大量正文；已取消複製，剪貼簿不變。請查看 Console 診斷。");
@@ -7338,6 +7788,19 @@ ${body}
 
 
         applyReadableOneNoteStyles(clone);
+        // Some renderers use a literal newline inside a pre-wrap paragraph.
+        for (const para of clone.querySelectorAll('p')) {
+            if (para.closest('pre,code,table') || para.children.length) continue;
+            const parts=para.textContent.split(/\r?\n/);
+            if (parts.length<2) continue;
+            para.textContent=parts.shift();
+            for (const part of parts) para.append(document.createElement('br'),part);
+        }
+        for (const para of clone.querySelectorAll('p + p')) {
+            if (para.closest('li,td,th,blockquote,pre')) continue;
+            para.style.marginTop='10pt';
+            para.previousElementSibling.style.marginBottom='10pt';
+        }
         const preConversionText = clone.textContent || '';
         const treeBlocks = promoteAltWRenderedTreeBlocks(clone);
         const phaseSections = preserveAltWPhaseSections(clone);
@@ -7395,6 +7858,7 @@ ${body}
         const cleaner=document.createTreeWalker(clone,NodeFilter.SHOW_TEXT);
         while (cleaner.nextNode()) {
             const n=cleaner.currentNode;
+            if (n.parentElement.closest('pre,code,[data-ai-prompt-bridge-code-lines]')) continue;
             n.textContent=(n.textContent||'').replace(/(?:&#x20;|&#32;|&nbsp;)/gi,' ').replace(/[\u200b\u2060]/g,'');
         }
         if (diagramSnapshots.length) {
@@ -7408,9 +7872,31 @@ ${body}
             }
             diagramSnapshots=usable;
         }
+        if (target.check) {
+            const fresh=freshAltWTurn(target);
+            if (!fresh || altWProbe(fresh).signature!==target.check.signature) {
+                alert('Alt+W 擷取期間回答或圖形已改變，已保留原剪貼簿，請等畫面穩定後再試。');
+                return;
+            }
+            const embedded=clone.querySelectorAll('[data-ai-prompt-bridge-visual-snapshot] img[src^="data:image/png"]').length;
+            if (target.check.timedOut || embedded<target.check.peak || embedded!==diagramSnapshots.length) {
+                const reason=target.check.timedOut ? '圖形等待逾時' : '圖形數量不符';
+                if (!confirm('Alt+W '+reason+'，可能缺圖。掃描最多 '+target.check.peak+
+                    ' 張，待載入標記 '+target.check.waiting+' 個，已嵌入 '+embedded+
+                    ' 張。要複製目前內容嗎？取消可保留原剪貼簿。')) return;
+                if (!freshAltWTurn(target)) return;
+            }
+        }
         // Diagnostics are actionable without requiring users to guess which
         // card failed. This is intentionally informational; readable content
         // is still exported even when a graphic cannot be captured.
+        const reportAltW=()=>{
+            const notice='Alt+W v'+AI_PROMPT_BRIDGE_VERSION+' 已複製最新 AI 回答：'+textContent.length+
+                ' 字，嵌入圖形 '+diagramSnapshots.length+' 張';
+            if (target.check && !diagramSnapshots.length)
+                toast(notice+'（未偵測到可嵌入圖形，請核對原文）','#a16207',3200);
+            else toast(notice);
+        };
         const graphicFailureMessage = () => diagramFailures.slice(0,3).map(f =>
             `${f.kind||'unknown'}：${String(f.reason||'unknown').slice(0,110)}${f.preview?' ['+f.preview.slice(0,28)+']':''}`
         ).join('\n');
@@ -7424,7 +7910,7 @@ ${body}
                         "text/plain": new Blob([textContent], { type: "text/plain" })
                     }, diagramSnapshots.length ? {"image/png":diagramSnapshots[0].blob} : {}))
                 ]);
-                toast(`Alt+W v${AI_PROMPT_BRIDGE_VERSION} 已複製最新 AI 回答：${textContent.length} 字`);
+                reportAltW();
                 if (diagramFailures.length) alert(`Alt+W 已複製文字及可用圖片，但 ${diagramFailures.length} 個圖形未能完整保留。\n${graphicFailureMessage()}\n詳細資訊亦已寫入 Console。`);
                 return;
             }
@@ -7439,7 +7925,7 @@ ${body}
         }
         try {
             if (writeSingleAnswerViaCopyEvent(htmlContent, textContent)) {
-                toast(`Alt+W v${AI_PROMPT_BRIDGE_VERSION} 已複製最新 AI 回答：${textContent.length} 字`);
+                reportAltW();
                 if (diagramFailures.length) alert(`Alt+W 已複製文字及可用圖片，但 ${diagramFailures.length} 個圖形未能完整保留。\n${graphicFailureMessage()}\n詳細資訊亦已寫入 Console。`);
                 return;
             }
@@ -7987,6 +8473,7 @@ ${body}
     }
 
     onReady(async () => {
+        observeLatestFlows();
         showStartupProbe();
         showRequestedSessionExport();
         await ensurePanel();
