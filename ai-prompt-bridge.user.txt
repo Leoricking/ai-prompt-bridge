@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AI Prompt Bridge
 // @namespace    https://ai-prompt-bridge.local/ai-prompt-bridge
-// @version      1.96.5
+// @version      1.96.8
 // @description  Cross-AI prompt bridge for ChatGPT, Gemini, Claude, DeepSeek, Qwen, Perplexity and Cursor workflows. Dual Alt+W modes: editable OneNote readable export and Alt+Shift+W ChatGPT visual snapshot.
 // @author       Rossi
 // @match        https://chatgpt.com/*
@@ -30,7 +30,7 @@
 (function () {
     "use strict";
 
-    const AI_PROMPT_BRIDGE_VERSION = "1.96.5";
+    const AI_PROMPT_BRIDGE_VERSION = "1.96.8";
     console.log("[AI Prompt Bridge] injected", AI_PROMPT_BRIDGE_VERSION, location.href);
 
     function showStartupProbe() {
@@ -622,7 +622,14 @@
         const threads = [...outer[0].querySelectorAll('[data-thread-user-message-navigation-content]')]
             .filter(isActiveChatGPTContainer);
         if (threads.length === 1) return threads[0];
-        return outer[0].querySelector('[data-thread-user-message-navigation-content]') ? null : outer[0];
+        // Multiple navigation-content nodes may represent individual turns,
+        // not multiple conversations. Use their shared active main as the
+        // boundary; the last USER bubble still defines the latest reply.
+        if (threads.length > 1) {
+            console.info('[AI Prompt Bridge] multiple navigation nodes; using active main', {count:threads.length});
+            return outer[0];
+        }
+        return outer[0];
     }
 
     // v1.95: Determine turn boundaries before examining renderer-specific markup.
@@ -690,9 +697,23 @@
                     }
                 }
                 const uniqueBars = [...new Set(bars)];
-                if (uniqueBars.length !== 1) return;
-                // The action bar proves the reply is finished; don't export it.
-                uniqueBars[0].remove();
+                if (uniqueBars.length !== 1) {
+                    // Modern ChatGPT can move the response toolbar outside the
+                    // answer range. Accept only an explicit assistant TURN
+                    // marker within the range, never an arbitrary paragraph.
+                    const explicitTurn = [...clipped.querySelectorAll(
+                        '[data-message-author-role="assistant"],'+
+                        '[data-testid*="assistant-message"],'+
+                        '[data-chatgpt-search-unit-key$=":assistant"],'+
+                        '[data-content-search-unit-key$=":assistant"]')];
+                    if (!explicitTurn.length) {
+                        console.warn('[AI Prompt Bridge] bounded answer rejected: no assistant marker or unique toolbar', {
+                            toolbars:uniqueBars.length, userCount:users.length,
+                            textChars:normalize(clipped).length
+                        });
+                        return;
+                    }
+                } else uniqueBars[0].remove();
                 answer = clipped;
             }
             answer.querySelectorAll(uiSelector).forEach(node=>node.remove());
@@ -739,9 +760,19 @@
         const blocks = collectChatGPTBoundedTurns(latestOnly,undefined,false,graphics);
         const latest = blocks[blocks.length-1];
         // A newly submitted unanswered user prompt must not copy an older reply.
-        if (!latest || latest.role !== 'assistant') return null;
+        if (!latest || latest.role !== 'assistant') {
+            console.warn('[AI Prompt Bridge] latest answer boundary unavailable', {
+                mainFound:!!latestChatGPTThread(), boundedBlocks:blocks.length,
+                assistantRoleNodes:document.querySelectorAll('[data-message-author-role="assistant"]').length,
+                userRoleNodes:document.querySelectorAll('[data-message-author-role="user"]').length,
+                navigationNodes:document.querySelectorAll('[data-thread-user-message-navigation-content]').length
+            });
+            return null;
+        }
         const memory=graphics ? attachFlowMemory(latest,graphics) : null;
-        return {element:latest.node.cloneNode(true), memory, graphics, anchor:latest.anchor, source:'unified-answer',
+        // latest.node is already a detached Range clone. Retain its node identity
+        // until the diagram anchors are included in the Office working copy.
+        return {element:latestOnly ? latest.node : latest.node.cloneNode(true), memory, graphics, anchor:latest.anchor, source:'unified-answer',
             sourceRoot:latest.node, sourceText:latest.text, textLength:latest.text.length,
             boundedTurn:true};
     }
@@ -7242,6 +7273,13 @@ ${body}
         }
         const aligned=originals.length===copies.length;
         graphics.owner=originals.find(n=>n.matches('[data-message-author-role="assistant"],[class*="DilResponseRoot"],.markdown,.prose')) || main;
+        // Match a card before Office cleanup removes its buttons and labels.
+        // Never annotate the live conversation or match a partial Range by index.
+        graphics.cardCopies=new WeakMap();
+        if (aligned) originals.forEach((el,i)=>{
+            if (el.matches('section,figure,div,[role="img"]') && el.localName===copies[i].localName)
+                graphics.cardCopies.set(el,copies[i]);
+        });
         graphics.pending=new Map();
         graphics.parents=new Map();
         if (aligned && flowMemory) for (const old of flowMemory.entries.values()) {
@@ -7313,7 +7351,15 @@ ${body}
         if (node.matches('img') && !node.complete) await node.decode();
         if (node.matches('iframe')) throw new Error('無法直接讀取內嵌頁面的流程圖');
         if (node.matches('svg')) {
-            if (node.querySelector('image,img,iframe,canvas,video')) throw new Error('流程圖含外部媒體');
+            if (node.querySelector('iframe,canvas,video')) throw new Error('流程圖含內嵌媒體');
+            for (const item of node.querySelectorAll('image,img')) {
+                const uri=item.getAttribute('href') || item.getAttribute('xlink:href') || item.getAttribute('src') || '';
+                if (!/^data:image\/(png|jpeg|webp|gif);base64,[a-z0-9+/=\s]+$/i.test(uri))
+                    throw new Error('流程圖含外部或不支援的圖片');
+                const check=new Image();
+                check.src=uri;
+                await check.decode();
+            }
             const replica=node.cloneNode(true);
             const nodes=[node,...node.querySelectorAll('*')];
             [replica,...replica.querySelectorAll('*')].forEach((el,i)=>{
@@ -7350,11 +7396,11 @@ ${body}
             try {
                 const image=await renderAltWWithRetry(()=>renderedDiagramPng(diagrams[i]),target.check);
                 snapshots.push({...image,kind:diagrams[i].kind,
-                    sourceNode:diagrams[i].node,sourceText:diagrams[i].text,index:i});
+                    sourceNode:target.graphics?.cardCopies?.get(diagrams[i].node) || diagrams[i].node,sourceText:diagrams[i].text,index:i});
             } catch(error) {
                 console.warn('[AI Prompt Bridge] v1.95.8 visual block unavailable',
                     {kind:diagrams[i].kind,index:i,error});
-                failures.push({kind:diagrams[i].kind,index:i,reason:String(error?.message||error),preview:diagrams[i].text.slice(0,60)});
+                failures.push({kind:diagrams[i].kind,stage:'轉圖',index:i,reason:String(error?.message||error),preview:diagrams[i].text.slice(0,60)});
             }
         }
         for (const slot of target.element.querySelectorAll('[data-apb-flow]')) {
@@ -7365,7 +7411,7 @@ ${body}
                 rememberFlow(target.memory,graphic,image);
                 snapshots.push({...image,kind:'flow',sourceNode:slot,alt:graphic.label,sourceText:graphic.label.replace(/\s+/g,''),index:diagrams.length+snapshots.length});
             } catch(error) {
-                failures.push({kind:'flow',reason:String(error),preview:graphic.label.slice(0,60)});
+                failures.push({kind:'flow',stage:'轉圖',reason:String(error?.message||error),preview:graphic.label.slice(0,60)});
             }
         }
         return {snapshots,failures};
@@ -7381,7 +7427,9 @@ ${body}
             const anchored=[...clone.querySelectorAll('[data-apb-visual-anchor]')]
                 .find(n=>n.getAttribute('data-apb-visual-anchor')===String(snap.index));
             const all=[...clone.querySelectorAll('figure,section,div,[role="img"]')]
-                .filter(n=>!n.closest('[data-ai-prompt-bridge-visual-snapshot]'));
+                .filter(n=>!n.closest('[data-ai-prompt-bridge-visual-snapshot]') &&
+                    !n.querySelector('[data-ai-prompt-bridge-visual-snapshot],[data-apb-visual-anchor]') &&
+                    !n.hasAttribute('data-apb-visual-anchor'));
             // Exact normalized text first. Handle the rare case where the Office
             // cleaner removes a small action label within the visual by requiring
             // BOTH the beginning and ending of the meaningful fingerprint and
@@ -7399,7 +7447,8 @@ ${body}
             const candidates=exact.length?exact:near;
             candidates.sort((a,b)=>a.querySelectorAll('*').length-b.querySelectorAll('*').length);
             const node=anchored || candidates[0];
-            if (!node) throw new Error('Cannot locate original '+snap.kind+' graphic after Office conversion');
+            if (!node || node.querySelector('[data-ai-prompt-bridge-visual-snapshot],[data-apb-visual-anchor]'))
+                throw new Error('無法安全定位圖形，保留原文與其他插圖');
             const visual=document.createElement('figure');
             visual.setAttribute('data-ai-prompt-bridge-visual-snapshot',snap.kind);
             visual.style.cssText='margin:12pt auto 16pt auto;padding:0;max-width:100%;line-height:normal;text-align:center;';
@@ -7867,11 +7916,12 @@ ${body}
                 try { replaceOfficeGraphicsInPlace(clone,[snap]); usable.push(snap); }
                 catch (error) {
                     console.warn('[AI Prompt Bridge] graphic replacement omitted',snap.kind,error);
-                    diagramFailures.push({kind:snap.kind,reason:String(error?.message||error),preview:snap.sourceText.slice(0,60)});
+                    diagramFailures.push({kind:snap.kind,stage:'放回原位',reason:String(error?.message||error),preview:snap.sourceText.slice(0,60)});
                 }
             }
             diagramSnapshots=usable;
         }
+        let acknowledged=false;
         if (target.check) {
             const fresh=freshAltWTurn(target);
             if (!fresh || altWProbe(fresh).signature!==target.check.signature) {
@@ -7881,10 +7931,20 @@ ${body}
             const embedded=clone.querySelectorAll('[data-ai-prompt-bridge-visual-snapshot] img[src^="data:image/png"]').length;
             if (target.check.timedOut || embedded<target.check.peak || embedded!==diagramSnapshots.length) {
                 const reason=target.check.timedOut ? '圖形等待逾時' : '圖形數量不符';
+                const details=diagramFailures.slice(0,3).map(f=>
+                    (f.stage||'偵測')+'失敗 ['+(f.preview||f.kind).slice(0,45)+'] '+String(f.reason).slice(0,100));
+                if (!details.length && embedded<target.check.peak)
+                    details.push('先前偵測到的部分圖形已無法定位，請核對原文。');
+                const detail=details.length ? '\n'+details.join('\n')+'\n' : '';
                 if (!confirm('Alt+W '+reason+'，可能缺圖。掃描最多 '+target.check.peak+
                     ' 張，待載入標記 '+target.check.waiting+' 個，已嵌入 '+embedded+
-                    ' 張。要複製目前內容嗎？取消可保留原剪貼簿。')) return;
-                if (!freshAltWTurn(target)) return;
+                    ' 張。'+detail+'要複製目前內容嗎？取消可保留原剪貼簿。')) return;
+                acknowledged=true;
+                const checked=freshAltWTurn(target);
+                if (!checked || altWProbe(checked).signature!==target.check.signature) {
+                    alert('確認期間回答已改變，保留原剪貼簿。');
+                    return;
+                }
             }
         }
         // Diagnostics are actionable without requiring users to guess which
@@ -7911,7 +7971,7 @@ ${body}
                     }, diagramSnapshots.length ? {"image/png":diagramSnapshots[0].blob} : {}))
                 ]);
                 reportAltW();
-                if (diagramFailures.length) alert(`Alt+W 已複製文字及可用圖片，但 ${diagramFailures.length} 個圖形未能完整保留。\n${graphicFailureMessage()}\n詳細資訊亦已寫入 Console。`);
+                if (!acknowledged && diagramFailures.length) alert(`Alt+W 已複製文字及可用圖片，但 ${diagramFailures.length} 個圖形未能完整保留。\n${graphicFailureMessage()}\n詳細資訊亦已寫入 Console。`);
                 return;
             }
         } catch (error) {
@@ -7926,7 +7986,7 @@ ${body}
         try {
             if (writeSingleAnswerViaCopyEvent(htmlContent, textContent)) {
                 reportAltW();
-                if (diagramFailures.length) alert(`Alt+W 已複製文字及可用圖片，但 ${diagramFailures.length} 個圖形未能完整保留。\n${graphicFailureMessage()}\n詳細資訊亦已寫入 Console。`);
+                if (!acknowledged && diagramFailures.length) alert(`Alt+W 已複製文字及可用圖片，但 ${diagramFailures.length} 個圖形未能完整保留。\n${graphicFailureMessage()}\n詳細資訊亦已寫入 Console。`);
                 return;
             }
         } catch (error) {

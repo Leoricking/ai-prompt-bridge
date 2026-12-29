@@ -1,4 +1,4 @@
-# AI Prompt Bridge v1.96.5
+# AI Prompt Bridge v1.96.8
 
 AI Prompt Bridge 是 Tampermonkey 使用者腳本，支援在 ChatGPT、Gemini、Claude、DeepSeek 等網站擷取回答或已載入的對話，並複製到 OneNote／Word。
 
@@ -24,7 +24,7 @@ AI Prompt Bridge 是 Tampermonkey 使用者腳本，支援在 ChatGPT、Gemini�
 
 1. 在 Tampermonkey 先備份舊版，並確認**僅啟用一份** AI Prompt Bridge，避免快捷鍵重複觸發。
 2. 打開原有 AI Prompt Bridge 腳本，完整覆蓋 `ai-prompt-bridge.user.js` 原始碼後儲存；`ai-prompt-bridge.user.txt` 是相同內容的文字備份。
-3. 檢查 `@version` 和 `AI_PROMPT_BRIDGE_VERSION` 均為 `1.96.5`。
+3. 檢查 `@version` 和 `AI_PROMPT_BRIDGE_VERSION` 均為 `1.96.8`。
 4. 重新整理 ChatGPT 網頁；先以一則只有一般文字的最新 AI 回答測試 `Alt+W`，再測試表格、架構圖、配速雙色卡片及 `Alt+N`。
 
 ### 1.3 腳本沒有反應時怎麼排查
@@ -85,7 +85,7 @@ git diff --check
 
 ## 5. 版本與測試狀態
 
-目前腳本為 **v1.96.5**，包含 Alt+W 多行程式碼、段落間距、流程圖、雙色配速卡片辨識、一般表格保留 HTML、Checklist 原位 PNG 等改善。這些功能在既有人工 DOM 測試中有通過紀錄，但**實際 Opera → OneNote 的完整貼上尚未驗收**。詳細差異、歷次修改與測試界限列於下方歷史區域，不會遮蔽首頁的操作步驟。
+目前腳本為 **v1.96.8**（下述為既有功能與歷史修正，實機驗收狀態見下方），包含 Alt+W 多行程式碼、段落間距、流程圖、雙色配速卡片辨識、一般表格保留 HTML、Checklist 原位 PNG 等改善。這些功能在既有人工 DOM 測試中有通過紀錄，但**實際 Opera → OneNote 的完整貼上尚未驗收**。詳細差異、歷次修改與測試界限列於下方歷史區域，不會遮蔽首頁的操作步驟。
 
 ---
 
@@ -3370,3 +3370,23 @@ git commit -m "fix: hide Office grid lines in Alt+W code blocks" -m "- Base the 
 - 若無法確認單一回答，停止複製並保留剪貼簿；完整 Session 維持使用 Alt+N。
 - 保留 v1.92 的 OneNote 文字／表格／樹狀結構處理，以及 Alt+N、Alt+S、Gemini 等既有功能。
 - Node.js 語法與靜態隔離測試已執行；Opera／OneNote 實機驗收尚未完成。
+
+
+---
+
+## v1.96.7：最新回答邊界診斷（2026-12-29）
+
+- 多個 ChatGPT navigation-content 節點時，使用共同的 active main 判定範圍。
+- 缺少回覆工具列時，允許以明確的 assistant turn 標記確認候選內容。
+- 補充 Alt+W 無法確定回合邊界時的 Console 診斷資訊。
+- 此版未完成 Opera／Chromium → OneNote 實機驗收。
+
+---
+
+## v1.96.8：完整文件與版本一致性修正（2026-12-30）
+
+- 修正上一版 `@version` 為 1.96.7、內部 `AI_PROMPT_BRIDGE_VERSION` 卻為 1.96.6 的不一致。
+- 恢復原始完整 README，保留安裝設定、功能操作、排錯與歷史變更紀錄；新紀錄放在末尾。
+- 保留 Alt+W、Alt+N、Alt+Shift+W、Alt+S、OneNote 富文字及圖形處理原有實作。
+- 已完成 JavaScript 語法檢查、檔案一致性與 ZIP CRC 檢查。
+- 尚未在實際 Opera／Chromium 與 OneNote 執行端對端測試，不能據此宣稱先前的 Alt+W／Alt+N 問題已修復。
