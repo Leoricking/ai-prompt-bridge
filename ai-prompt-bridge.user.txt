@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AI Prompt Bridge
 // @namespace    https://ai-prompt-bridge.local/ai-prompt-bridge
-// @version      1.96.8
+// @version      1.96.10
 // @description  Cross-AI prompt bridge for ChatGPT, Gemini, Claude, DeepSeek, Qwen, Perplexity and Cursor workflows. Dual Alt+W modes: editable OneNote readable export and Alt+Shift+W ChatGPT visual snapshot.
 // @author       Rossi
 // @match        https://chatgpt.com/*
@@ -30,7 +30,7 @@
 (function () {
     "use strict";
 
-    const AI_PROMPT_BRIDGE_VERSION = "1.96.8";
+    const AI_PROMPT_BRIDGE_VERSION = "1.96.10";
     console.log("[AI Prompt Bridge] injected", AI_PROMPT_BRIDGE_VERSION, location.href);
 
     function showStartupProbe() {
@@ -593,8 +593,9 @@
     // The source DOM can be virtualized: only report the *loaded, identifiable* turns.
     // A complete-session command must have at least one verified user question, and
     // every DIL assistant section must remain in the captured ordered inventory.
-    function diagnoseUnifiedSession(scope) {
-        const blocks = getUnifiedConversationBlocks(scope);
+    function diagnoseUnifiedSession(scope, office = false) {
+        const blocks = office && getSiteName()==='ChatGPT' ?
+            collectChatGPTBoundedTurns(false,scope,false,null,true) : getUnifiedConversationBlocks(scope);
         const users = blocks.filter(b=>b.role==='user').length;
         const assistants = blocks.filter(b=>b.role==='assistant').length;
         const status = {site:getSiteName(),users,assistants,blocks:blocks.length,
@@ -635,7 +636,7 @@
     // v1.95: Determine turn boundaries before examining renderer-specific markup.
     // A DIL/Markdown root may contain several turns; it is never a trusted
     // answer boundary on its own. Do not use viewport-sized / longest fallbacks.
-    function collectChatGPTBoundedTurns(latestOnly = false, main = latestOnly ? latestChatGPTThread() : document.querySelector('main,[role="main"]'), forPicker = false, graphics = null) {
+    function collectChatGPTBoundedTurns(latestOnly = false, main = latestOnly ? latestChatGPTThread() : document.querySelector('main,[role="main"]'), forPicker = false, graphics = null, office = false, flowCache = null) {
         if (!main) return [];
         const users = getChatGPTUserBubbles(main, [], latestOnly || forPicker).sort((a,b) =>
             (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
@@ -654,6 +655,8 @@
         const content = (range, anchor) => {
             const clipped = document.createElement('div');
             clipped.appendChild(range.cloneContents());
+            if ((office || forPicker) && clipped.querySelector('svg'))
+                freezeRoundFlows(range,clipped,flowCache);
             if (graphics) {
                 try { bindAltWGraphics(range,main,clipped,graphics); }
                 catch (error) { console.warn('[AI Prompt Bridge] flow binding',error); }
@@ -5249,6 +5252,7 @@
             if (office && tag === 'br') { lines.push('\n'); return; }
             if (tag === "img") {
                 const alt = node.getAttribute("alt") || "image";
+                if (node.dataset.apbRoundPng) { lines.push('[流程圖] '+alt); return; }
                 const src = node.getAttribute("src") || "";
                 lines.push(`[Image: ${alt}${src ? " | " + src : ""}]`);
                 return;
@@ -5305,8 +5309,29 @@
         return rounds;
     }
 
-    async function scanChatGPTRounds(scope, url) {
-        const read = () => numberedRounds(collectChatGPTBoundedTurns(false, scope, true));
+    // Per-document snapshots. Never persist chat history or hold live page anchors.
+    const pickerCache = new Map();
+    let pickerJob = null;
+    function closePickerJob() {
+        const job = pickerJob;
+        if (!job) return;
+        pickerJob = null;
+        clearInterval(job.timer);
+        job.dialog?.close();
+        job.dialog?.remove();
+    }
+    function checkPickerPage() {
+        if (pickerJob && (location.href !== pickerJob.url || !pickerJob.main.isConnected)) closePickerJob();
+    }
+    window.navigation?.addEventListener('currententrychange', checkPickerPage);
+    window.addEventListener('popstate', checkPickerPage);
+    window.addEventListener('pagehide', () => { closePickerJob(); pickerCache.clear(); });
+    function pickerSnapshot(round) {
+        return round.map(({role,text,node}) => ({role,text,node:node.cloneNode(true)}));
+    }
+    async function scanChatGPTRounds(scope, job) {
+        const flowCache = new WeakMap();
+        const read = () => numberedRounds(collectChatGPTBoundedTurns(false, scope, true, null, false, flowCache));
         const initial = read();
         const anchor = initial[0]?.[0].node || scope.querySelector('[data-turn-key],article') || scope;
         let scroller = anchor.parentElement;
@@ -5318,7 +5343,12 @@
         const originalTop = scroller.scrollTop;
         const ordered = new Map();
         const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
-        const atTarget = () => location.href === url && scope.isConnected;
+        const atTarget = () => job === pickerJob && location.href === job.url && scope.isConnected;
+        async function waitVisible(ms) {
+            await pause(ms);
+            while (atTarget() && document.hidden) await pause(200);
+            return atTarget();
+        }
         const move = y => scroller.scrollTo({top:y, behavior:'instant'});
         function capture(batch) {
             for (const round of batch) {
@@ -5331,7 +5361,7 @@
                 const prev = ordered.get(key);
                 if (!prev || round.length > prev.length ||
                     (round.length === prev.length && round.at(-1).text.length > prev.at(-1).text.length)) {
-                    ordered.set(key, round.map(block => ({...block, node:block.node.cloneNode(true)})));
+                    ordered.set(key, pickerSnapshot(round));
                 }
             }
         }
@@ -5341,7 +5371,7 @@
             let height = -1;
             for (let attempt = 0; attempt < 24 && atTarget(); attempt++) {
                 move(0);
-                await pause(550);
+                if (!await waitVisible(550)) return [];
                 if (scroller.scrollTop <= 1 && height === scroller.scrollHeight) break;
                 height = scroller.scrollHeight;
             }
@@ -5349,15 +5379,16 @@
                 capture(read());
                 const remaining = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop;
                 if (remaining <= 2) {
-                    await pause(350);
+                    if (!await waitVisible(350)) return [];
                     if (!atTarget()) return [];
                     capture(read());
                     if (scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 2) break;
                 }
                 const before = scroller.scrollTop;
                 move(before + Math.max(1, Math.floor(scroller.clientHeight * 0.85)));
-                await pause(130);
-                if (scroller.scrollTop <= before + 0.5) break;
+                if (!await waitVisible(130)) return [];
+                if (scroller.scrollTop <= before + 0.5 && scroller.scrollHeight-scroller.clientHeight-scroller.scrollTop>2)
+                    throw new Error('scroll stalled');
             }
             if (!atTarget()) return [];
             return ordered.size ? [...ordered.values()] : initial;
@@ -5366,10 +5397,10 @@
         }
     }
 
-    let roundPickerLoading = false;
-    async function showRoundPicker() {
+    async function showRoundPicker(refresh = false) {
+        checkPickerPage();
+        if (pickerJob || document.hidden) return;
         const id = 'ai-prompt-bridge-round-picker';
-        if (document.getElementById(id) || roundPickerLoading) return;
         const originalUrl = location.href;
         const site = getSiteName();
         let scope = latestChatGPTThread();
@@ -5378,116 +5409,184 @@
             const outer = mains.filter(main => !mains.some(other => other !== main && other.contains(main)));
             if (outer.length === 1) scope = outer[0];
         }
-        let blocks = [];
-        let scanned;
-        if (scope && site === 'ChatGPT') {
-            roundPickerLoading = true;
-            try {
-                // Some Project layouts mark only the currently navigated turn.
-                const main = scope.closest('main,[role="main"]') || scope;
-                scanned = await scanChatGPTRounds(main, originalUrl);
-                if (location.href !== originalUrl) return;
-            } finally { roundPickerLoading = false; }
-        } else if (scope && site === 'Gemini') {
-            blocks = getUnifiedConversationBlocks(scope);
-        } else if (scope) {
-            const users = '[data-message-author-role="user"],[data-testid="user-message"]';
-            const answers = '[data-message-author-role="assistant"],[data-testid="assistant-message"],.font-claude-message';
-            const roles = users + ',' + answers;
-            blocks = [...scope.querySelectorAll(roles)]
-                .filter(node => !node.parentElement.closest(roles) && isActiveChatGPTContainer(node))
-                .map(node => ({node, role:node.matches(users) ? 'user' : 'assistant', text:node.innerText.trim()}));
+        if (!scope) return toast('請等待對話載入後再按 Alt+J。');
+        const main = scope.closest('main,[role="main"]') || scope;
+        const job = pickerJob = {url:originalUrl,main};
+        job.timer = setInterval(checkPickerPage, 250);
+        const current = () => pickerJob === job && location.href === originalUrl && main.isConnected;
+        try {
+            await openPicker();
+        } catch (error) {
+            console.warn('[AI Prompt Bridge] Alt+J',error);
+            if (current()) toast('Alt+J 掃描失敗，請稍後重試。');
+        } finally {
+            if (pickerJob === job && !job.dialog?.open) closePickerJob();
         }
-        const rounds = scanned || numberedRounds(blocks);
-        if (!rounds.length) {
-            alert('目前頁面無法辨識問答回合。請先開啟對話並載入訊息。');
-            return;
-        }
-        const dialog = document.createElement('dialog');
-        dialog.id = id;
-        dialog.style.cssText = 'width:min(620px,88vw);max-height:80vh;margin:auto;padding:18px;border:1px solid #aaa;border-radius:10px;background:white;color:#222;font:15px/1.5 system-ui;';
-        const heading = document.createElement('strong');
-        heading.id = id + '-title';
-        heading.textContent = '選擇問答回合（已載入 ' + rounds.length + ' 輪）';
-        dialog.setAttribute('aria-labelledby', heading.id);
-        const list = document.createElement('ol');
-        list.style.cssText = 'max-height:48vh;overflow:auto;padding-left:3em;list-style:decimal;margin:10px 0;';
-        const form = document.createElement('form');
-        form.style.cssText = 'display:flex;gap:10px;align-items:center;flex-wrap:wrap;';
-        const input = document.createElement('input');
-        input.type = 'text';
-        input.inputMode = 'numeric';
-        input.placeholder = '輸入編號，按 Enter 複製';
-        input.setAttribute('aria-label', '問答回合編號');
-        input.style.cssText = 'width:15em;padding:5px;border:1px solid #aaa;';
-        const status = document.createElement('div');
-        status.setAttribute('role', 'status');
-        let copying = false;
-        async function select(number) {
-            if (copying) return;
-            if (location.href !== originalUrl) {
-                dialog.close();
-                alert('目前對話已切換，請重新按 Alt+J。');
-                return;
-            }
-            const round = rounds[number-1];
-            if (!round || round.length < 2) {
-                status.textContent = round ? '這一輪尚無可辨識的回答。' : '請輸入 1 到 ' + rounds.length + ' 的整數。';
-                input.select();
-                return;
-            }
-            copying = true;
-            try {
-                if (await copyFullSessionRichTextForOffice('第 ' + number + ' 輪', round)) dialog.close();
-            } catch (_) {
-                status.textContent = '剪貼簿寫入失敗，請再試一次。';
-            } finally { copying = false; }
-        }
-        const preview = block => (block.text || '').replace(/\s+/g,' ').trim().slice(0,88) || '圖片或附件';
-        rounds.forEach((round, index) => {
-            const li = document.createElement('li');
-            const button = document.createElement('button');
-            button.type = 'button';
-            button.style.cssText = 'text-align:left;white-space:pre-line;padding:6px;color:inherit;background:transparent;width:100%;border:0;border-bottom:1px solid #ddd;';
-            button.textContent = '問　' + preview(round[0]) + '\n答　' + (round[1] ? preview(round[1]) : '尚無回答');
-            button.addEventListener('click', () => select(index+1));
-            const details = document.createElement('details');
-            const summary = document.createElement('summary');
-            summary.textContent = '預覽第 ' + (index + 1) + ' 輪全文';
-            summary.style.cssText = 'cursor:pointer;color:#24539a;padding:4px 0;';
-            details.append(summary);
-            details.addEventListener('toggle', () => {
-                if (!details.open || details.children.length > 1) return;
-                for (const block of round) {
-                    const label = document.createElement('strong');
-                    label.textContent = block.role === 'user' ? '問題' : '回答';
-                    const body = document.createElement('div');
-                    body.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px;line-height:1.6;margin:2px 0 12px;';
-                    body.textContent = block.text || '圖片或附件';
-                    details.append(label, body);
+        async function openPicker() {
+            let blocks = [];
+            let scanned, entry;
+            const chat = site === 'ChatGPT';
+            const key = chat && /\/c\/[^/]+/.test(location.pathname) ? originalUrl : null;
+            const old = key && pickerCache.get(key);
+            const reuse = old && refresh !== true;
+            if (chat) {
+                if (reuse) {
+                    entry = old;
+                    scanned = entry.rounds;
+                } else {
+                    if (!isLatestChatGPTAnswerReady()) return toast('回答生成中，請完成後再掃描。');
+                    scanned = await scanChatGPTRounds(main, job);
+                    if (!current() || document.hidden) return;
+                    if (!isLatestChatGPTAnswerReady()) return toast('生成中，這次掃描未儲存。');
+                    entry = {time:new Date().toLocaleTimeString(),top:old?.top || 0,last:0};
+                    if (key && scanned.length) {
+                        entry.rounds = scanned.map(r => r[0].anchor ? pickerSnapshot(r) : r);
+                        scanned = entry.rounds;
+                        entry.size = scanned.reduce((n,r)=>n+r.reduce((v,b)=>v+b.node.outerHTML.length,0),0);
+                    }
                 }
+                if (key && scanned.length) {
+                    pickerCache.delete(key);
+                    pickerCache.set(key,entry);
+                    while (pickerCache.size > 4 || (pickerCache.size > 1 &&
+                        [...pickerCache.values()].reduce((n,v)=>n+v.size,0)>12000000))
+                        pickerCache.delete(pickerCache.keys().next().value);
+                }
+            } else if (scope && site === 'Gemini') {
+                blocks = getUnifiedConversationBlocks(scope);
+            } else if (scope) {
+                const users = '[data-message-author-role="user"],[data-testid="user-message"]';
+                const answers = '[data-message-author-role="assistant"],[data-testid="assistant-message"],.font-claude-message';
+                const roles = users + ',' + answers;
+                blocks = [...scope.querySelectorAll(roles)]
+                    .filter(node => !node.parentElement.closest(roles) && isActiveChatGPTContainer(node))
+                    .map(node => ({node, role:node.matches(users) ? 'user' : 'assistant', text:node.innerText.trim()}));
+            }
+            const rounds = scanned || numberedRounds(blocks);
+            if (!rounds.length) {
+                alert('目前頁面無法辨識問答回合。請先開啟對話並載入訊息。');
+                return;
+            }
+            const dialog = document.createElement('dialog');
+            job.dialog = dialog;
+            dialog.id = id;
+            dialog.style.cssText = 'width:min(620px,88vw);max-height:80vh;margin:auto;padding:18px;border:1px solid #aaa;border-radius:10px;background:white;color:#222;font:15px/1.5 system-ui;';
+            const heading = document.createElement('strong');
+            heading.id = id + '-title';
+            heading.textContent = '選擇問答回合（已載入 ' + rounds.length + ' 輪）';
+            dialog.setAttribute('aria-labelledby', heading.id);
+            const list = document.createElement('ol');
+            list.style.cssText = 'max-height:48vh;overflow:auto;padding-left:3em;list-style:decimal;margin:10px 0;';
+            const form = document.createElement('form');
+            form.style.cssText = 'display:flex;gap:10px;align-items:center;flex-wrap:wrap;';
+            const input = document.createElement('input');
+            input.type = 'text';
+            input.inputMode = 'numeric';
+            input.placeholder = '輸入編號，按 Enter 複製';
+            input.setAttribute('aria-label', '問答回合編號');
+            input.style.cssText = 'width:15em;padding:5px;border:1px solid #aaa;';
+            const status = document.createElement('div');
+            status.setAttribute('role', 'status');
+            let copying = false;
+            async function select(number) {
+                if (copying) return;
+                if (!current() || !dialog.open || document.hidden) {
+                    dialog.close();
+                    alert('目前對話已切換，請重新按 Alt+J。');
+                    return;
+                }
+                const round = rounds[number-1];
+                if (!round || round.length < 2) {
+                    status.textContent = round ? '這一輪尚無可辨識的回答。' : '請輸入 1 到 ' + rounds.length + ' 的整數。';
+                    input.select();
+                    return;
+                }
+                copying = true;
+                if (entry) entry.top = list.scrollTop;
+                try {
+                    if (await copyFullSessionRichTextForOffice('第 ' + number + ' 輪', round, current) && current()) {
+                        if (entry) entry.last = number;
+                        dialog.close();
+                    }
+                } catch (_) {
+                    status.textContent = '剪貼簿寫入失敗，請再試一次。';
+                } finally { copying = false; }
+            }
+            const preview = block => (block.text || '').replace(/\s+/g,' ').trim().slice(0,88) || '圖片或附件';
+            rounds.forEach((round, index) => {
+                const li = document.createElement('li');
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.style.cssText = 'text-align:left;white-space:pre-line;padding:6px;color:inherit;background:transparent;width:100%;border:0;border-bottom:1px solid #ddd;';
+                button.textContent = '問　' + preview(round[0]) + '\n答　' + (round[1] ? preview(round[1]) : '尚無回答');
+                if (entry?.last === index+1) {
+                    button.style.background = '#dcfce7';
+                    button.textContent = '上次複製 · ' + button.textContent;
+                }
+                button.addEventListener('click', () => select(index+1));
+                const details = document.createElement('details');
+                const summary = document.createElement('summary');
+                summary.textContent = '預覽第 ' + (index + 1) + ' 輪全文';
+                summary.style.cssText = 'cursor:pointer;color:#24539a;padding:4px 0;';
+                details.append(summary);
+                details.addEventListener('toggle', () => {
+                    if (!details.open || details.children.length > 1) return;
+                    for (const block of round) {
+                        const label = document.createElement('strong');
+                        label.textContent = block.role === 'user' ? '問題' : '回答';
+                        const body = document.createElement('div');
+                        body.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px;line-height:1.6;margin:2px 0 12px;';
+                        body.textContent = block.text || '圖片或附件';
+                        details.append(label, body);
+                    }
+                });
+                li.append(button, details);
+                list.append(li);
             });
-            li.append(button, details);
-            list.append(li);
-        });
-        const submit = document.createElement('button');
-        submit.type = 'submit';
-        submit.textContent = '複製';
-        const close = document.createElement('button');
-        close.type = 'button';
-        close.textContent = '取消';
-        close.onclick = () => dialog.close();
-        form.onsubmit = event => {
-            event.preventDefault();
-            const digits = input.value.trim();
-            select(/^\d+$/.test(digits) ? Number(digits) : 0);
-        };
-        form.append(input, submit, close);
-        dialog.append(heading, list, form, status);
-        dialog.addEventListener('close', () => dialog.remove(), {once:true});
-        document.body.append(dialog);
-        dialog.showModal();
-        input.focus();
+            const submit = document.createElement('button');
+            submit.type = 'submit';
+            submit.textContent = '複製';
+            const close = document.createElement('button');
+            close.type = 'button';
+            close.textContent = '取消';
+            close.onclick = () => dialog.close();
+            form.onsubmit = event => {
+                event.preventDefault();
+                const digits = input.value.trim();
+                select(/^\d+$/.test(digits) ? Number(digits) : 0);
+            };
+            form.append(input, submit, close);
+            dialog.append(heading);
+            if (chat) {
+                const notice = document.createElement('div');
+                notice.style.cssText = 'color:#475569;font-size:13px;margin-top:6px';
+                notice.textContent = (reuse ? '快取' : '掃描') + ' · ' + entry.time +
+                    (entry.last ? ' · 上次複製第 ' + entry.last + ' 輪' : '') +
+                    '。新增或修改問答後，請重新掃描。';
+                const again = document.createElement('button');
+                again.type = 'button';
+                again.textContent = '重新掃描';
+                again.style.cssText = 'background:#0f766e;color:white;padding:5px 10px;border-radius:5px;cursor:pointer';
+                again.onclick = () => {
+                    if (!current() || copying) return;
+                    entry.top = list.scrollTop;
+                    closePickerJob();
+                    showRoundPicker(true);
+                };
+                form.append(again);
+                dialog.append(notice);
+                list.addEventListener('scroll', () => { if (dialog.open) entry.top = list.scrollTop; });
+            }
+            dialog.append(list, form, status);
+            dialog.addEventListener('close', () => {
+                if (pickerJob === job) closePickerJob();
+                else dialog.remove();
+            }, {once:true});
+            document.body.append(dialog);
+            dialog.showModal();
+            input.focus({preventScroll:true});
+            if (entry) list.scrollTop = entry.top;
+        }
     }
 
     function sessionLink(value) {
@@ -5551,7 +5650,7 @@
         history.replaceState(history.state, '', location.pathname + location.search);
     }
 
-    async function copyFullSessionRichTextForOffice(triggerName = "Alt+N", round = null) {
+    async function copyFullSessionRichTextForOffice(triggerName = "Alt+N", round = null, stillCurrent = null) {
         const label = sessionLabel();
         // Full-session export MUST ignore current selection.
         // Alt+W is the only selection/single-answer rich copy shortcut.
@@ -5566,7 +5665,7 @@
         if (round) {
             transcript = buildUnifiedSessionTranscript(round).transcript;
         } else if (['ChatGPT','Gemini'].includes(getSiteName())) {
-            const check = diagnoseUnifiedSession(latestChatGPTThread());
+            const check = diagnoseUnifiedSession(latestChatGPTThread(),true);
             if (!check.valid) {
                 alert(`Alt+N 無法確認已載入完整對話（User ${check.status.users} / AI ${check.status.assistants}）。未改動剪貼簿。請查看 Console 的 v1.85 session verification；目前仍不能從不存在的 DOM 還原舊訊息。`);
                 return;
@@ -5575,12 +5674,18 @@
         } else {
             transcript = buildFullSessionTranscriptElement();
         }
+        const sourceUrl=location.href;
+        const valid=()=>location.href===sourceUrl && !document.hidden && (!stillCurrent || stillCurrent());
+        const flows=await renderRoundFlows(transcript,valid);
+        if (!flows || !valid()) return false;
+        if (flows.failed && (!confirm(triggerName+' 有 '+flows.failed+' 張流程圖無法轉圖。要保留分隔文字並繼續複製嗎？') || !valid())) return false;
+        const flowNote=flows.count ? '（已嵌入 '+flows.count+' 張流程圖）' : '';
         // Do not run cleanOfficeExportElement() on the whole transcript here.
         // Each message clone is already cleaned; transcript-level cleanup strips the user bubble/background styles.
         normalizeOfficeLayoutStyles(transcript);
 
         const messageCount = transcript.querySelectorAll("[data-ai-prompt-bridge-message]").length;
-        const textContent = richElementToPlainText(transcript);
+        const textContent = richElementToPlainText(transcript, !!(flows.count || flows.failed));
 
         if ((!round && (!textContent || textContent.length < 20)) || (round && !textContent && !transcript.querySelector("img"))) {
             alert("抓到的 session 內容太短。請先往上捲動載入舊訊息，再按 Alt+N。");
@@ -5609,13 +5714,15 @@
 
                 const countLabel = messageCount ? `${messageCount} 則 / ` : "";
                 const warn = messageCount <= 1 ? "（只抓到 1 則，請先往上捲動載入舊訊息）" : "";
-                toast(`${triggerName} 已複製「${label}」到 OneNote / Word：${countLabel}${textContent.length} 字${warn}`, undefined, 6500);
+                toast(`${triggerName}${flowNote} 已複製「${label}」到 OneNote / Word：${countLabel}${textContent.length} 字${warn}`, undefined, 6500);
                 return true;
             }
         } catch (error) {
             console.warn("[AI Prompt Bridge] full-session rich clipboard failed, fallback to plain text", error);
         }
 
+        if (!valid()) return false;
+        if (flows.count && (!confirm('圖文剪貼簿無法寫入，要改用純文字嗎？流程圖只保留文字標籤。') || !valid())) return false;
         copyText(plainText, `${triggerName} 已複製「${label}」純文字（${messageCount || "?"} 則 / ${textContent.length} 字）`, 6500);
         return true;
     }
@@ -7308,7 +7415,7 @@ ${body}
             const hint=[host,host.parentElement,host.parentElement?.parentElement,node]
                 .filter(Boolean).map(describe).join(' ');
             const marked=/mermaid|flowchart|diagram|流程圖|架構圖/i.test(hint);
-            if (rect.width<100 || rect.height<75) {
+            if (rect.width<100 || (rect.height<75 && !(rect.height>0 && isBoxFlow(node)))) {
                 // A hidden diagram is not an ordinary toolbar glyph.
                 const sized=Number(node.getAttribute('width'))>=160 && Number(node.getAttribute('height'))>=125;
                 if ((rect.width===0 || rect.height===0) && (marked || sized ||
@@ -7344,6 +7451,101 @@ ${body}
         }
     }
 
+    function styledFlowClone(node) {
+        const replica=node.cloneNode(true);
+        const nodes=[node,...node.querySelectorAll('*')];
+        [replica,...replica.querySelectorAll('*')].forEach((el,i)=>{
+            const css=nodes[i].ownerDocument.defaultView.getComputedStyle(nodes[i]);
+            for (const prop of ['fill','fill-opacity','stroke-opacity','stroke','stroke-width','stroke-dasharray','stroke-linecap','opacity','color','background-color','font-family','font-size','font-weight','text-anchor','dominant-baseline','line-height','text-align','white-space','display','margin','padding','marker-end','marker-start']) {
+                const v=css.getPropertyValue(prop);
+                el.style.setProperty(prop,v.replace(/url\("[^"]*#([^"]+)"\)/g,'url("#$1")'));
+            }
+        });
+        replica.querySelectorAll('script,style').forEach(n=>n.remove());
+        return replica;
+    }
+
+    function isBoxFlow(svg) {
+        return svg.matches('svg') && svg.querySelectorAll('text,foreignObject').length>=2 &&
+            !!svg.querySelector('path,line,polyline,rect,polygon');
+    }
+
+    // Keep computed styles while the source is still mounted. Rasterize only
+    // the selected round so browsing long conversations does not render every PNG.
+    function freezeRoundFlows(range,clipped,flowCache) {
+        const roots=root=>[...root.querySelectorAll('svg')].filter(n=>!n.parentElement?.closest('svg'));
+        const live=roots(range.commonAncestorContainer).filter(n=>range.intersectsNode(n));
+        const copies=roots(clipped);
+        for (const [i,copy] of copies.entries()) {
+            if (!isBoxFlow(copy) || copy.closest('nav,aside,form,pre,code')) continue;
+            const svg=live[i];
+            const label=[...copy.querySelectorAll('text,foreignObject')].map(n=>
+                [...n.querySelectorAll('tspan')].length ? [...n.querySelectorAll('tspan')].map(t=>t.textContent.trim()).join(' ') :
+                n.textContent.trim()).filter(Boolean).join(' · ') || '流程圖';
+            const slot=document.createElement('div');
+            slot.dataset.apbRoundFlow=label;
+            slot.textContent=label;
+            for (let el=copy.parentElement; el && el!==clipped; el=el.parentElement) {
+                if (!el.matches('button,[role="button"]')) continue;
+                const shell=document.createElement('div');
+                shell.append(...el.childNodes);
+                el.replaceWith(shell);
+                el=shell;
+            }
+            if (live.length===copies.length && svg && svg.isEqualNode(copy)) {
+                const rect=svg.getBoundingClientRect();
+                const box=svg.viewBox?.baseVal;
+                const w=rect.width || box?.width || svg.width?.baseVal?.value;
+                const h=rect.height || box?.height || svg.height?.baseVal?.value;
+                if (w>0 && h>0) {
+                    slot.dataset.w=Math.ceil(w);
+                    slot.dataset.h=Math.ceil(h);
+                    const previous=flowCache?.get(svg);
+                    let frozen;
+                    if (previous && previous.source.isEqualNode(copy) && previous.w===w && previous.h===h) {
+                        frozen=previous.snapshot.cloneNode(true);
+                    } else {
+                        frozen=styledFlowClone(svg);
+                        flowCache?.set(svg,{source:copy.cloneNode(true),snapshot:frozen.cloneNode(true),w,h});
+                    }
+                    slot.replaceChildren(frozen);
+                    // Keep labels separate for the Alt+J text preview.
+                    frozen.querySelectorAll('text,foreignObject').forEach(n=>n.after(document.createTextNode(' ')));
+                }
+            }
+            copy.replaceWith(slot);
+        }
+    }
+
+    async function renderRoundFlows(root,valid) {
+        let count=0, failed=0;
+        for (const slot of root.querySelectorAll('[data-apb-round-flow]')) {
+            if (!valid()) return null;
+            const label=slot.dataset.apbRoundFlow;
+            try {
+                const node=slot.querySelector('svg');
+                if (!node) throw new Error('流程圖未載入');
+                const rect={width:Number(slot.dataset.w),height:Number(slot.dataset.h)};
+                if (!(rect.width>0 && rect.height>0)) throw new Error('無法辨識流程圖尺寸');
+                const png=await altWFlowImage({node,rect});
+                const img=document.createElement('img');
+                img.src=png.dataUrl;
+                img.alt=label;
+                img.width=Math.min(960,png.width);
+                img.height=Math.max(1,Math.round(img.width*png.height/png.width));
+                img.style.cssText='display:block;max-width:100%;height:auto;margin:10pt auto';
+                img.dataset.apbRoundPng='1';
+                slot.replaceChildren(img);
+                count++;
+            } catch (error) {
+                console.warn('[AI Prompt Bridge] round flow',error);
+                slot.textContent='[流程圖] '+label;
+                failed++;
+            }
+        }
+        return {count,failed};
+    }
+
     async function altWFlowImage({node,rect}) {
         const width=Math.ceil(rect.width), height=Math.ceil(rect.height);
         if (width*height>5000000) throw new Error('流程圖尺寸超過上限');
@@ -7360,16 +7562,7 @@ ${body}
                 check.src=uri;
                 await check.decode();
             }
-            const replica=node.cloneNode(true);
-            const nodes=[node,...node.querySelectorAll('*')];
-            [replica,...replica.querySelectorAll('*')].forEach((el,i)=>{
-                const css=nodes[i].ownerDocument.defaultView.getComputedStyle(nodes[i]);
-                for (const prop of ['fill','stroke','stroke-width','stroke-dasharray','stroke-linecap','opacity','color','background-color','font-family','font-size','font-weight','text-anchor','dominant-baseline','line-height','text-align','white-space','display','margin','padding','marker-end','marker-start']) {
-                    const v=css.getPropertyValue(prop);
-                    el.style.setProperty(prop,v.replace(/url\("[^"]*#([^"]+)"\)/g,'url("#$1")'));
-                }
-            });
-            replica.querySelectorAll('script,style').forEach(n=>n.remove());
+            const replica=node.isConnected ? styledFlowClone(node) : node.cloneNode(true);
             replica.style.cssText+=';max-width:none;width:'+width+'px;height:'+height+'px';
             replica.setAttribute('width',width);
             replica.setAttribute('height',height);
